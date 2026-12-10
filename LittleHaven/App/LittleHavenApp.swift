@@ -10,6 +10,8 @@ struct LittleHavenApp: App {
             RootView()
                 .environment(app)
                 .onAppear {
+                    // Cloud simulators have no audio device, and starting audio there hangs the app.
+                    guard !ScreenshotMode.isActive else { return }
                     SoundEngine.shared.start()
                     app.applyAudioSettings()
                 }
