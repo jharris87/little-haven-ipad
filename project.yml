@@ -1,0 +1,47 @@
+name: LittleHaven
+options:
+  bundleIdPrefix: org.jonespetroleum
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "2.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    VERSIONING_SYSTEM: apple-generic
+    TARGETED_DEVICE_FAMILY: "2"
+    ENABLE_PREVIEWS: YES
+    SWIFT_OPTIMIZATION_LEVEL: "-O"
+targets:
+  LittleHaven:
+    type: application
+    platform: iOS
+    sources:
+      - path: LittleHaven
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.jonespetroleum.littlehaven
+        PRODUCT_NAME: Little Haven
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Little Haven
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UIStatusBarHidden: YES
+        INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "Little Haven saves the pictures you choose to keep to your Photos."
+        INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
+        INFOPLIST_KEY_LSApplicationCategoryType: "public.app-category.kids-games"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        CODE_SIGN_STYLE: Automatic
+        SWIFT_OPTIMIZATION_LEVEL: "-O"
+schemes:
+  LittleHaven:
+    build:
+      targets:
+        LittleHaven: all
+    run:
+      config: Debug
+    archive:
+      config: Release

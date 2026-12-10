@@ -1,0 +1,59 @@
+# Codemagic cloud builds for the native iPad app (no Mac needed). See README.md.
+# XcodeGen turns project.yml into LittleHaven.xcodeproj on Codemagic's Mac, then Xcode builds it.
+workflows:
+  # 1) Compile check: no Apple signing needed. Run this first to confirm the code builds.
+  ipad-compile-check:
+    name: iPad compile check (simulator, unsigned)
+    max_build_duration: 30
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Install XcodeGen
+        script: brew install xcodegen
+      - name: Generate the Xcode project
+        script: xcodegen generate
+      - name: Build for the iPad simulator
+        script: |
+          set -o pipefail
+          xcodebuild build \
+            -project LittleHaven.xcodeproj \
+            -scheme LittleHaven \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO | tee /tmp/xcodebuild.log | xcpretty || (tail -200 /tmp/xcodebuild.log; exit 1)
+    artifacts:
+      - /tmp/xcodebuild.log
+
+  # 2) Signed build uploaded to App Store Connect / TestFlight.
+  ipad-testflight:
+    name: iPad → TestFlight
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    integrations:
+      # The App Store Connect API key you added in Codemagic (Team settings > Integrations) named "Codemagic".
+      app_store_connect: Codemagic
+    environment:
+      ios_signing:
+        distribution_type: app_store
+        bundle_identifier: org.jonespetroleum.littlehaven
+      xcode: latest
+    # No "triggering" section: it builds only when you press "Start new build".
+    scripts:
+      - name: Install XcodeGen
+        script: brew install xcodegen
+      - name: Generate the Xcode project
+        script: xcodegen generate
+      - name: Use the signing profile
+        script: xcode-project use-profiles
+      - name: Set the build number
+        script: agvtool new-version -all $PROJECT_BUILD_NUMBER
+      - name: Build the signed app
+        script: xcode-project build-ipa --project LittleHaven.xcodeproj --scheme LittleHaven
+    artifacts:
+      - build/ios/ipa/*.ipa
+      - /tmp/xcodebuild_logs/*.log
+    publishing:
+      app_store_connect:
+        auth: integration
+        submit_to_testflight: false
