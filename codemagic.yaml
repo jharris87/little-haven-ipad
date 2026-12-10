@@ -72,26 +72,23 @@ workflows:
           mkdir -p shots
           # Warm-up launch: the first frame on a cold simulator can take a while.
           xcrun simctl launch "$UDID" org.jonespetroleum.littlehaven -LHShot home -LHLandscape NO
-          sleep 40
+          sleep 25
           xcrun simctl io "$UDID" screenshot shots/warmup.png > /dev/null 2>&1
           for LAND in NO YES; do
             for S in home play:pond play:garden play:fidgets play:pond:voice play:pond:ending voice rest; do
               NAME=$(echo "$S" | tr ':' '_')
               [ "$LAND" = "YES" ] && NAME="land_$NAME" || NAME="port_$NAME"
               xcrun simctl launch --terminate-running-process "$UDID" org.jonespetroleum.littlehaven -LHShot "$S" -LHLandscape "$LAND"
-              sleep 12
+              sleep 8
               xcrun simctl io "$UDID" screenshot "shots/$NAME.png" > /dev/null 2>&1
             done
           done
           ls -la shots
           echo "Crash reports:"
           ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i -E "little|haven" || echo none
-          mkdir -p shots/crashes
-          cp ~/Library/Logs/DiagnosticReports/*Little* shots/crashes/ 2>/dev/null || true
           xcrun simctl spawn "$UDID" log show --last 10m --predicate 'process CONTAINS "Little Haven"' --style compact 2>/dev/null | tail -60 || true
     artifacts:
       - shots/*.png
-      - shots/crashes/*
 
   # 3) Signed build uploaded to App Store Connect / TestFlight.
   ipad-testflight:
