@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 extension Color {
     init(hex: UInt32, opacity: Double = 1) {
@@ -73,8 +74,8 @@ struct JellyButtonStyle: ButtonStyle {
         configuration.label
             .font(.system(.headline, design: .rounded).weight(.bold))
             .foregroundStyle(.white)
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
+            .padding(.horizontal, Device.isPhone ? 14 : 20)
+            .padding(.vertical, Device.isPhone ? 11 : 14)
             .background(
                 RoundedRectangle(cornerRadius: radius, style: .continuous)
                     .fill(LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing))
@@ -109,8 +110,19 @@ struct OrbButtonStyle: ButtonStyle {
     }
 }
 
+/// Phone sizing. The layouts were drawn for iPad; on iPhone big type and fixed
+/// sizes shrink so text keeps room to breathe.
+enum Device {
+    static let isPhone = UIDevice.current.userInterfaceIdiom == .phone
+    /// A size for iPad, scaled down on iPhone.
+    static func s(_ ipad: CGFloat, phone: CGFloat? = nil) -> CGFloat {
+        isPhone ? (phone ?? ipad * 0.7) : ipad
+    }
+}
+
 extension Font {
     static func rounded(_ size: CGFloat, _ weight: Font.Weight = .bold) -> Font {
-        .system(size: size, weight: weight, design: .rounded)
+        let sized = (Device.isPhone && size > 18) ? max(18, (size * 0.72).rounded()) : size
+        return .system(size: sized, weight: weight, design: .rounded)
     }
 }

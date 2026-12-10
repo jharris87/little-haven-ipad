@@ -109,12 +109,11 @@ struct PlayScreen: View {
     private var compactTopBar: some View {
         HStack(spacing: 8) {
             homeButton(size: phoneOrb)
-            Text(activity.title)
-                .font(.rounded(20, .heavy))
+            Image(systemName: activity.symbol)
+                .font(.system(size: 22, weight: .bold))
                 .foregroundStyle(.white)
-                .lineLimit(1)
-                .minimumScaleFactor(0.6)
                 .shadow(color: .black.opacity(0.25), radius: 4, y: 1)
+                .accessibilityLabel(activity.title)
             Spacer(minLength: 4)
             choiceMenu(size: phoneOrb)
             pauseButton(size: phoneOrb)

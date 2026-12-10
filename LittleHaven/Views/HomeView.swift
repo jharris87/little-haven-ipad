@@ -18,14 +18,14 @@ struct HomeView: View {
                             favoritesSection
                         }
                         allSection
-                        Text("Little Haven · native iPad edition 2.0")
+                        Text("Little Haven 2.0")
                             .font(.rounded(13, .medium))
                             .foregroundStyle(.white.opacity(0.7))
                             .frame(maxWidth: .infinity)
                             .padding(.bottom, 8)
                     }
-                    .padding(.horizontal, 32)
-                    .padding(.top, 28)
+                    .padding(.horizontal, Device.s(32, phone: 16))
+                    .padding(.top, Device.s(28, phone: 12))
                 }
                 .scrollIndicators(.hidden)
                 bottomBar
@@ -50,9 +50,9 @@ struct HomeView: View {
     // MARK: Header
 
     private var header: some View {
-        HStack(alignment: .center, spacing: 20) {
+        HStack(alignment: .center, spacing: Device.s(20, phone: 12)) {
             if haven.companion.presence != .hidden {
-                TappableCompanion(settings: haven.companion, size: haven.companion.large ? 150 : 118, still: app.reduceMotion)
+                TappableCompanion(settings: haven.companion, size: Device.s(haven.companion.large ? 150 : 118, phone: haven.companion.large ? 96 : 76), still: app.reduceMotion)
             }
             VStack(alignment: .leading, spacing: 6) {
                 Text(greeting)
@@ -60,6 +60,8 @@ struct HomeView: View {
                     .foregroundStyle(.white.opacity(0.9))
                 Text(haven.name)
                     .font(.rounded(48, .heavy))
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.7)
                     .foregroundStyle(.white)
                     .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
                 Text("What would you like to play?")
@@ -169,8 +171,8 @@ struct HomeView: View {
     }
 
     private var columns: [GridItem] {
-        let min: CGFloat = haven.settings.largeTiles ? 330 : 250
-        return [GridItem(.adaptive(minimum: min), spacing: 20)]
+        let min: CGFloat = Device.isPhone ? (haven.settings.largeTiles ? 300 : 150) : (haven.settings.largeTiles ? 330 : 250)
+        return [GridItem(.adaptive(minimum: min), spacing: Device.s(20, phone: 12))]
     }
 
     private func sectionTitle(_ s: String, symbol: String) -> some View {
@@ -202,16 +204,16 @@ struct HomeView: View {
                 SoundEngine.shared.ui(.pad, midi: 60, gain: 0.4)
                 app.go(.rest)
             } label: {
-                Label("Take a break", systemImage: "moon.stars.fill")
+                Label(Device.isPhone ? "Break" : "Take a break", systemImage: "moon.stars.fill")
             }
             .buttonStyle(JellyButtonStyle(colors: [Color(hex: 0x4FC3FF), Color(hex: 0x5B6CFF)]))
 
-            Spacer()
+            Spacer(minLength: 4)
 
-            CaregiverButton()
+            CaregiverButton(compact: Device.isPhone)
         }
-        .padding(.horizontal, 28)
-        .padding(.vertical, 14)
+        .padding(.horizontal, Device.s(28, phone: 14))
+        .padding(.vertical, Device.s(14, phone: 8))
         .background(.ultraThinMaterial)
     }
 }
@@ -233,17 +235,19 @@ struct ActivityTile: View {
             ZStack(alignment: .topTrailing) {
                 VStack(alignment: .leading, spacing: 10) {
                     TileArt(activity: activity, still: still)
-                        .frame(height: large ? 190 : 140)
+                        .frame(height: Device.s(large ? 190 : 140, phone: large ? 170 : 96))
                         .frame(maxWidth: .infinity)
                     Text(activity.title)
                         .font(.rounded(large ? 28 : 23, .heavy))
                         .foregroundStyle(.white)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.8)
                     Text(activity.subtitle)
                         .font(.rounded(large ? 18 : 15, .medium))
                         .foregroundStyle(.white.opacity(0.88))
                         .lineLimit(2)
                 }
-                .padding(18)
+                .padding(Device.s(18, phone: 12))
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(
                     RoundedRectangle(cornerRadius: 32, style: .continuous)

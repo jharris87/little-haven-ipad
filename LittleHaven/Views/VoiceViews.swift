@@ -28,8 +28,8 @@ struct PhraseCard: View {
             } else {
                 VStack(spacing: 10) {
                     Image(systemName: phrase.symbol)
-                        .font(.system(size: large ? 56 : 44, weight: .bold))
-                        .frame(height: large ? 70 : 56)
+                        .font(.system(size: Device.s(large ? 56 : 44, phone: large ? 44 : 34), weight: .bold))
+                        .frame(height: Device.s(large ? 70 : 56, phone: large ? 54 : 42))
                     Text(phrase.text)
                         .font(.rounded(large ? 28 : 22, .heavy))
                         .multilineTextAlignment(.center)
@@ -37,8 +37,8 @@ struct PhraseCard: View {
                         .minimumScaleFactor(0.7)
                 }
                 .foregroundStyle(.white)
-                .padding(16)
-                .frame(maxWidth: .infinity, minHeight: large ? 190 : 150)
+                .padding(Device.s(16, phone: 10))
+                .frame(maxWidth: .infinity, minHeight: Device.s(large ? 190 : 150, phone: large ? 150 : 112))
                 .background(cardShape.fill(gradient))
                 .overlay(cardShape.fill(LinearGradient(colors: [.white.opacity(0.35), .clear], startPoint: .top, endPoint: .center)))
                 .overlay(cardShape.strokeBorder(.white.opacity(0.6), lineWidth: 2))
@@ -67,11 +67,11 @@ struct MessageOverlay: View {
     var body: some View {
         ZStack {
             Rectangle().fill(.ultraThinMaterial).ignoresSafeArea()
-            VStack(spacing: 28) {
+            VStack(spacing: Device.s(28, phone: 18)) {
                 Image(systemName: phrase.symbol)
-                    .font(.system(size: 120, weight: .bold))
+                    .font(.system(size: Device.s(120, phone: 76), weight: .bold))
                     .foregroundStyle(.white)
-                    .frame(width: 230, height: 230)
+                    .frame(width: Device.s(230, phone: 150), height: Device.s(230, phone: 150))
                     .background(Circle().fill(LinearGradient(colors: [color, color.mix(with: .purple, by: 0.3)], startPoint: .top, endPoint: .bottom)))
                     .shadow(color: color.opacity(0.6), radius: 30)
                     .scaleEffect(shown ? 1 : 0.6)
@@ -79,6 +79,8 @@ struct MessageOverlay: View {
                     .font(.rounded(72, .heavy))
                     .foregroundStyle(Palette.ink)
                     .multilineTextAlignment(.center)
+                    .lineLimit(3)
+                    .minimumScaleFactor(0.6)
                 Button(action: onClose) {
                     Label("OK", systemImage: "checkmark")
                         .font(.rounded(26, .heavy))
@@ -86,7 +88,7 @@ struct MessageOverlay: View {
                 }
                 .buttonStyle(JellyButtonStyle(colors: [Palette.mint, Color(hex: 0x1FA67A)]))
             }
-            .padding(40)
+            .padding(Device.s(40, phone: 20))
         }
         .onAppear {
             withAnimation(.spring(response: 0.5, dampingFraction: 0.55)) { shown = true }
@@ -106,25 +108,26 @@ struct VoiceBoardView: View {
         ZStack {
             AuroraBackground(colors: [Color(hex: 0xFF7AC6), Color(hex: 0xB45CFF), Color(hex: 0x6C63FF), Color(hex: 0xFFB36B)],
                              still: app.reduceMotion)
-            VStack(spacing: 20) {
+            VStack(spacing: Device.s(20, phone: 12)) {
                 HStack {
                     Button(action: onClose) {
                         Label(fromPlay ? "Back" : "Home", systemImage: fromPlay ? "chevron.left" : "house.fill")
                             .font(.rounded(20, .bold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 18).frame(height: 54)
+                            .padding(.horizontal, Device.s(18, phone: 14)).frame(height: Device.s(54, phone: 46))
                             .background(Capsule().fill(.ultraThinMaterial))
                     }
                     Spacer()
                     Text("My Voice")
                         .font(.rounded(44, .heavy))
                         .foregroundStyle(.white)
+                        .lineLimit(1)
                         .shadow(radius: 6)
                     Spacer()
-                    Color.clear.frame(width: 120, height: 10)
+                    Color.clear.frame(width: Device.s(120, phone: 90), height: 10)
                 }
                 ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: app.haven.settings.largeCards ? 240 : 190), spacing: 18)], spacing: 18) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: Device.s(app.haven.settings.largeCards ? 240 : 190, phone: app.haven.settings.largeCards ? 170 : 120), spacing: Device.s(18, phone: 12))], spacing: Device.s(18, phone: 12)) {
                         ForEach(app.haven.allPhrases) { p in
                             PhraseCard(phrase: p, large: app.haven.settings.largeCards) { tap(p) }
                         }
@@ -133,7 +136,7 @@ struct VoiceBoardView: View {
                 }
                 .scrollIndicators(.hidden)
             }
-            .padding(28)
+            .padding(Device.s(28, phone: 14))
 
             if let p = shown {
                 MessageOverlay(phrase: p) { withAnimation { shown = nil } }

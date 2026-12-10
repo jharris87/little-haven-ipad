@@ -22,10 +22,12 @@ struct BreakView: View {
                 let phase = cycle < 4 ? 0 : (cycle < 5 ? 1 : (cycle < 9 ? 2 : 3))
                 let amount: Double = cycle < 4 ? cycle / 4 : (cycle < 5 ? 1 : (cycle < 9 ? 1 - (cycle - 5) / 4 : 0))
                 let eased = 0.5 - 0.5 * cos(amount * .pi)
-                VStack(spacing: 40) {
-                    Spacer()
+                VStack(spacing: Device.s(40, phone: 16)) {
+                    Spacer(minLength: 0)
                     BreathOrb(amount: eased, still: app.reduceMotion)
-                        .frame(width: 420, height: 420)
+                        .aspectRatio(1, contentMode: .fit)
+                        .frame(maxWidth: 420, maxHeight: 420)
+                        .layoutPriority(-1)
                     Text(label(phase))
                         .font(.rounded(44, .heavy))
                         .foregroundStyle(.white)
@@ -34,12 +36,14 @@ struct BreakView: View {
                     Text("Take your time. You can stay as long as you like.")
                         .font(.rounded(20, .medium))
                         .foregroundStyle(.white.opacity(0.75))
-                    Spacer()
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                    Spacer(minLength: 0)
                     Button(action: onClose) {
                         Label(closeTitle, systemImage: "arrow.uturn.backward")
                     }
                     .buttonStyle(JellyButtonStyle(colors: [Color(hex: 0x7B6CFF), Color(hex: 0x4FC3FF)]))
-                    .padding(.bottom, 30)
+                    .padding(.bottom, Device.s(30, phone: 12))
                 }
                 .onChange(of: phase) { _, p in breathSound(p) }
             }
@@ -114,12 +118,14 @@ struct GentleEndingView: View {
                            startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea()
             SparkleField(count: 30, still: app.reduceMotion)
-            VStack(spacing: 30) {
+            VStack(spacing: Device.s(30, phone: 16)) {
                 SunsetArt(still: app.reduceMotion)
-                    .frame(width: 320, height: 200)
+                    .frame(width: Device.s(320, phone: 220), height: Device.s(200, phone: 120))
                 Text(finished ? "All done. Well played!" : "Time to finish up")
                     .font(.rounded(50, .heavy))
                     .foregroundStyle(.white)
+                    .multilineTextAlignment(.center)
+                    .minimumScaleFactor(0.7)
                     .shadow(radius: 6)
                 if seconds > 0 && !finished {
                     ZStack {
@@ -133,18 +139,14 @@ struct GentleEndingView: View {
                             .foregroundStyle(.white)
                             .contentTransition(.numericText())
                     }
-                    .frame(width: 150, height: 150)
+                    .frame(width: Device.s(150, phone: 110), height: Device.s(150, phone: 110))
                 }
-                HStack(spacing: 16) {
-                    Button(action: onFinish) { Label("Finish now", systemImage: "house.fill") }
-                        .buttonStyle(JellyButtonStyle(colors: [Palette.mint, Color(hex: 0x1FA67A)]))
-                    Button(action: onKeepPlaying) { Label("Keep playing", systemImage: "play.fill") }
-                        .buttonStyle(JellyButtonStyle(colors: colors))
-                    Button(action: onBreak) { Label("Take a break", systemImage: "moon.stars.fill") }
-                        .buttonStyle(JellyButtonStyle(colors: [Color(hex: 0x4FC3FF), Color(hex: 0x5B6CFF)]))
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 16) { endingButtons }
+                    VStack(spacing: 12) { endingButtons }
                 }
             }
-            .padding(40)
+            .padding(Device.s(40, phone: 20))
         }
         .onAppear {
             remaining = Double(seconds)
@@ -188,5 +190,16 @@ struct SunsetArt: View {
                 gc.fill(hills, with: .color(Color(hex: 0x6C3CF0).opacity(0.85)))
             }
         }
+    }
+}
+
+extension GentleEndingView {
+    @ViewBuilder var endingButtons: some View {
+        Button(action: onFinish) { Label("Finish now", systemImage: "house.fill") }
+            .buttonStyle(JellyButtonStyle(colors: [Palette.mint, Color(hex: 0x1FA67A)]))
+        Button(action: onKeepPlaying) { Label("Keep playing", systemImage: "play.fill") }
+            .buttonStyle(JellyButtonStyle(colors: colors))
+        Button(action: onBreak) { Label("Take a break", systemImage: "moon.stars.fill") }
+            .buttonStyle(JellyButtonStyle(colors: [Color(hex: 0x4FC3FF), Color(hex: 0x5B6CFF)]))
     }
 }
