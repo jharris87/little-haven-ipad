@@ -127,7 +127,7 @@ struct VoiceBoardView: View {
                     Color.clear.frame(width: Device.s(120, phone: 90), height: 10)
                 }
                 ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: Device.s(app.haven.settings.largeCards ? 240 : 190, phone: app.haven.settings.largeCards ? 170 : 120), spacing: Device.s(18, phone: 12))], spacing: Device.s(18, phone: 12)) {
+                    LazyVGrid(columns: gridColumns, spacing: Device.s(18, phone: 12)) {
                         ForEach(app.haven.allPhrases) { p in
                             PhraseCard(phrase: p, large: app.haven.settings.largeCards) { tap(p) }
                         }
@@ -143,6 +143,12 @@ struct VoiceBoardView: View {
                     .transition(.opacity)
             }
         }
+    }
+
+    private var gridColumns: [GridItem] {
+        let large = app.haven.settings.largeCards
+        let minimum = Device.s(large ? 240 : 190, phone: large ? 170 : 120)
+        return [GridItem(.adaptive(minimum: minimum), spacing: Device.s(18, phone: 12))]
     }
 
     private func tap(_ p: Phrase) {
