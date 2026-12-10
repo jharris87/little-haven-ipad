@@ -83,12 +83,16 @@ workflows:
               xcrun simctl io "$UDID" screenshot "shots/$NAME.png" > /dev/null 2>&1
             done
           done
-          ls -la shots
+          # Small JPEGs keep the artifact download light.
+          mkdir -p shots/small
+          for f in shots/*.png; do sips -Z 700 -s format jpeg -s formatOptions 60 "$f" --out "shots/small/$(basename "${f%.png}").jpg" > /dev/null; done
+          rm shots/*.png
+          ls -la shots/small
           echo "Crash reports:"
           ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i -E "little|haven" || echo none
           xcrun simctl spawn "$UDID" log show --last 10m --predicate 'process CONTAINS "Little Haven"' --style compact 2>/dev/null | tail -60 || true
     artifacts:
-      - shots/*.png
+      - shots/small/*.jpg
 
   # 3) Signed build uploaded to App Store Connect / TestFlight.
   ipad-testflight:
