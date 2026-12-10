@@ -58,6 +58,9 @@ struct PlayScreen: View {
             SoundEngine.shared.setMusicBed(false)
             SoundEngine.shared.setPlayGate(paused: false, muted: false)
             app.caregiverUnlocked = false
+            if let o = ScreenshotMode.overlay {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { open(o) }
+            }
         }
         .onDisappear {
             SoundEngine.shared.stopAllPlaySounds()

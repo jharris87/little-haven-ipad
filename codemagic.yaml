@@ -32,7 +32,57 @@ workflows:
     artifacts:
       - /tmp/xcodebuild.log
 
-  # 2) Signed build uploaded to App Store Connect / TestFlight.
+  # 2) Screenshots on an iPhone 17 Pro Max simulator, portrait and landscape, to check phone layouts.
+  iphone-screenshots:
+    name: iPhone screenshots (simulator)
+    max_build_duration: 40
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Install XcodeGen
+        script: brew install xcodegen
+      - name: Generate the Xcode project
+        script: xcodegen generate
+      - name: Boot an iPhone 17 Pro Max simulator
+        script: |
+          xcrun simctl list devicetypes | grep -i "iphone 1[67]" || true
+          TYPE=$(xcrun simctl list devicetypes | grep -i "iPhone 17 Pro Max" | head -1 | sed -E 's/.*\((com\.apple[^)]*)\).*/\1/')
+          if [ -z "$TYPE" ]; then TYPE=$(xcrun simctl list devicetypes | grep -i "Pro Max" | tail -1 | sed -E 's/.*\((com\.apple[^)]*)\).*/\1/'); fi
+          echo "Device type: $TYPE"
+          UDID=$(xcrun simctl create shots "$TYPE")
+          echo "UDID=$UDID" >> $CM_ENV
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+      - name: Build for that simulator
+        script: |
+          set -o pipefail
+          xcodebuild build \
+            -project LittleHaven.xcodeproj \
+            -scheme LittleHaven \
+            -configuration Debug \
+            -destination "id=$UDID" \
+            -derivedDataPath build/dd \
+            CODE_SIGNING_ALLOWED=NO | tee /tmp/xcodebuild.log | xcpretty || (grep -E "error:" /tmp/xcodebuild.log | head -100; exit 1)
+      - name: Take screenshots
+        script: |
+          APP=$(find build/dd/Build/Products -name "*.app" -maxdepth 2 | head -1)
+          xcrun simctl install "$UDID" "$APP"
+          mkdir -p shots
+          for LAND in NO YES; do
+            for S in home play:pond play:bubbles play:trails play:stars play:playground play:garden play:fidgets play:pond:voice play:pond:rest play:pond:ending play:pond:message voice rest caregiver; do
+              NAME=$(echo "$S" | tr ':' '_')
+              [ "$LAND" = "YES" ] && NAME="land_$NAME" || NAME="port_$NAME"
+              xcrun simctl launch --terminate-running-process "$UDID" org.jonespetroleum.littlehaven -LHShot "$S" -LHLandscape "$LAND" > /dev/null
+              sleep 5
+              xcrun simctl io "$UDID" screenshot "shots/$NAME.png" > /dev/null 2>&1
+            done
+          done
+          ls -la shots
+    artifacts:
+      - shots/*.png
+
+  # 3) Signed build uploaded to App Store Connect / TestFlight.
   ipad-testflight:
     name: iPad → TestFlight
     max_build_duration: 60

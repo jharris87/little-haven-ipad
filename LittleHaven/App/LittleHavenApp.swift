@@ -50,6 +50,12 @@ struct RootView: View {
         .statusBarHidden(true)
         .onAppear {
             app.systemReduceMotion = systemReduceMotion
+            if let r = ScreenshotMode.route {
+                ScreenshotMode.applyOrientation()
+                app.route = r
+                launched = true
+                return
+            }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
                 withAnimation(.easeInOut(duration: 0.7)) { launched = true }
             }
