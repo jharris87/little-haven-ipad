@@ -21,7 +21,14 @@ workflows:
             -scheme LittleHaven \
             -configuration Debug \
             -destination 'generic/platform=iOS Simulator' \
-            CODE_SIGNING_ALLOWED=NO | tee /tmp/xcodebuild.log | xcpretty || (tail -200 /tmp/xcodebuild.log; exit 1)
+            CODE_SIGNING_ALLOWED=NO | tee /tmp/xcodebuild.log | xcpretty || (grep -E "error:" /tmp/xcodebuild.log | head -100; tail -80 /tmp/xcodebuild.log; exit 1)
+      - name: Confirm every Swift file was compiled
+        script: |
+          echo "Swift files in the project file:"
+          grep -c "\.swift in Sources" LittleHaven.xcodeproj/project.pbxproj || true
+          echo "Swift compile lines in the build log:"
+          grep -cE "SwiftCompile|CompileSwift" /tmp/xcodebuild.log || true
+          grep -E "warning:" /tmp/xcodebuild.log | sort -u | head -60 || true
     artifacts:
       - /tmp/xcodebuild.log
 
