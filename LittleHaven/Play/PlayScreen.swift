@@ -14,6 +14,14 @@ struct PlayScreen: View {
     @State private var stripCollapsed = false
     @State private var overlay: PlayOverlay? = nil
     @State private var showCaregiver = false
+    @Environment(\.horizontalSizeClass) private var hSize
+    @Environment(\.verticalSizeClass) private var vSize
+
+    /// iPhone in landscape (short height): controls move to slim side rails.
+    private var phoneLandscape: Bool { vSize == .compact }
+    /// iPhone in portrait (narrow width): one slim bar on top, one slim dock below.
+    private var phonePortrait: Bool { hSize == .compact && vSize != .compact }
+    private var isPhoneLayout: Bool { phoneLandscape || phonePortrait }
 
     init(activity: ActivityID, startChoice: String) {
         _ctx = State(initialValue: PlayContext(activity: activity, choice: startChoice))
@@ -24,15 +32,7 @@ struct PlayScreen: View {
     var body: some View {
         ZStack {
             background
-            VStack(spacing: 14) {
-                topBar
-                if !activity.choices.isEmpty { choiceStrip }
-                canvasCard
-                communicationRow
-            }
-            .padding(.horizontal, 22)
-            .padding(.top, 14)
-            .padding(.bottom, 12)
+            layout
 
             if let overlay {
                 overlayView(overlay)
@@ -66,6 +66,215 @@ struct PlayScreen: View {
         .onChange(of: ctx.paused) { _, _ in syncGate() }
         .onChange(of: ctx.muted) { _, _ in syncGate() }
         .onChange(of: ctx.choice) { _, c in app.remember(activity, c) }
+    }
+
+    @ViewBuilder private var layout: some View {
+        if phoneLandscape {
+            HStack(spacing: 10) {
+                leftRail
+                canvasCard
+                rightRail
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 6)
+        } else if phonePortrait {
+            VStack(spacing: 10) {
+                compactTopBar
+                canvasCard
+                compactDock
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 4)
+            .padding(.bottom, 4)
+        } else {
+            VStack(spacing: 14) {
+                topBar
+                if !activity.choices.isEmpty { choiceStrip }
+                canvasCard
+                communicationRow
+            }
+            .padding(.horizontal, 22)
+            .padding(.top, 14)
+            .padding(.bottom, 12)
+        }
+    }
+
+    // MARK: Phone controls
+
+    private let phoneOrb: CGFloat = 44
+
+    private var compactTopBar: some View {
+        HStack(spacing: 8) {
+            homeButton(size: phoneOrb)
+            Text(activity.title)
+                .font(.rounded(20, .heavy))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .shadow(color: .black.opacity(0.25), radius: 4, y: 1)
+            Spacer(minLength: 4)
+            choiceMenu(size: phoneOrb)
+            pauseButton(size: phoneOrb)
+            muteButton(size: phoneOrb)
+            moreMenu(size: phoneOrb)
+        }
+    }
+
+    private var compactDock: some View {
+        HStack(spacing: 8) {
+            quickPhraseButtons(size: 46)
+            Spacer(minLength: 0)
+            commButtons(size: 46)
+            CaregiverButton(compact: true) {
+                setPaused(true)
+                showCaregiver = true
+            }
+        }
+    }
+
+    private var leftRail: some View {
+        VStack(spacing: 8) {
+            homeButton(size: phoneOrb)
+            choiceMenu(size: phoneOrb)
+            Spacer(minLength: 0)
+            pauseButton(size: phoneOrb)
+            muteButton(size: phoneOrb)
+            moreMenu(size: phoneOrb)
+        }
+    }
+
+    private var rightRail: some View {
+        VStack(spacing: 8) {
+            quickPhraseButtons(size: phoneOrb)
+            Spacer(minLength: 0)
+            commButtons(size: phoneOrb)
+            CaregiverButton(compact: true) {
+                setPaused(true)
+                showCaregiver = true
+            }
+        }
+    }
+
+    private func homeButton(size: CGFloat) -> some View {
+        Button {
+            SoundEngine.shared.ui(.glass, midi: 72)
+            app.go(.home)
+        } label: { Image(systemName: "house.fill") }
+        .buttonStyle(OrbButtonStyle(size: size))
+        .accessibilityLabel("Home")
+    }
+
+    private func pauseButton(size: CGFloat) -> some View {
+        Button { setPaused(!ctx.paused) } label: {
+            Image(systemName: ctx.paused ? "play.fill" : "pause.fill")
+        }
+        .buttonStyle(OrbButtonStyle(size: size))
+        .accessibilityLabel(ctx.paused ? "Resume" : "Pause")
+    }
+
+    private func muteButton(size: CGFloat) -> some View {
+        Button { ctx.muted.toggle() } label: {
+            Image(systemName: ctx.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+        }
+        .buttonStyle(OrbButtonStyle(size: size))
+        .accessibilityLabel(ctx.muted ? "Turn sound on" : "Turn sound off for now")
+    }
+
+    @ViewBuilder private func choiceMenu(size: CGFloat) -> some View {
+        if !activity.choices.isEmpty {
+            Menu {
+                Picker(activity.choicesLabel, selection: Binding(get: { ctx.choice }, set: { pick($0) })) {
+                    ForEach(activity.choices) { c in
+                        Label(c.title, systemImage: c.symbol).tag(c.id)
+                    }
+                }
+                if let c = currentChoice {
+                    let fav = app.isFavoriteChoice(activity, c.id)
+                    Button {
+                        SoundEngine.shared.ui(.sparkle, midi: fav ? 72 : 84)
+                        app.toggleFavoriteChoice(activity, c.id)
+                    } label: {
+                        Label(fav ? "Unfavorite \(c.title)" : "Favorite \(c.title)", systemImage: fav ? "star.slash" : "star")
+                    }
+                }
+            } label: {
+                roundIcon(currentChoice?.symbol ?? "square.grid.2x2",
+                          colors: currentChoice?.colors ?? activity.colors, size: size)
+            }
+            .accessibilityLabel(activity.choicesLabel)
+            .accessibilityValue(currentChoice?.title ?? "")
+        }
+    }
+
+    private func moreMenu(size: CGFloat) -> some View {
+        Menu {
+            Button {
+                SoundEngine.shared.ui(.glass, midi: 79, gain: 0.25)
+                showTools = true
+            } label: { Label("Tools", systemImage: "slider.horizontal.3") }
+            Button {
+                SoundEngine.shared.ui(.sparkle, midi: app.isFavorite(activity) ? 72 : 84)
+                app.toggleFavorite(activity)
+            } label: {
+                Label(app.isFavorite(activity) ? "Remove from favorites" : "Add to favorites",
+                      systemImage: app.isFavorite(activity) ? "star.slash" : "star")
+            }
+        } label: {
+            Image(systemName: "slider.horizontal.3")
+                .font(.system(size: size * 0.42, weight: .bold, design: .rounded))
+                .foregroundStyle(.white)
+                .frame(width: size, height: size)
+                .background(Circle().fill(.ultraThinMaterial))
+                .overlay(Circle().strokeBorder(Color.white.opacity(0.4), lineWidth: 1))
+        }
+        .accessibilityLabel("Tools and favorites")
+    }
+
+    @ViewBuilder private func quickPhraseButtons(size: CGFloat) -> some View {
+        ForEach(app.haven.quickCards.prefix(2), id: \.self) { id in
+            if let p = app.haven.phrase(id) {
+                let color = Palette.rainbow[p.colorIndex % Palette.rainbow.count]
+                Button { say(p) } label: {
+                    roundIcon(p.symbol, colors: [color, color.opacity(0.75)], size: size)
+                }
+                .buttonStyle(TileButtonStyle())
+                .accessibilityLabel(p.text)
+            }
+        }
+    }
+
+    @ViewBuilder private func commButtons(size: CGFloat) -> some View {
+        Button { open(.voice) } label: {
+            roundIcon("bubble.left.and.text.bubble.right.fill", colors: [Color(hex: 0xFF5C9A), Color(hex: 0xB45CFF)], size: size)
+        }
+        .buttonStyle(TileButtonStyle())
+        .accessibilityLabel("My Voice")
+        Button { open(.rest) } label: {
+            roundIcon("moon.stars.fill", colors: [Color(hex: 0x4FC3FF), Color(hex: 0x5B6CFF)], size: size)
+        }
+        .buttonStyle(TileButtonStyle())
+        .accessibilityLabel("Break")
+        Button { allDone() } label: {
+            roundIcon("checkmark", colors: [Color(hex: 0x3EE6B5), Color(hex: 0x1FA67A)], size: size)
+        }
+        .buttonStyle(TileButtonStyle())
+        .accessibilityLabel("All done")
+    }
+
+    private func roundIcon(_ symbol: String, colors: [Color], size: CGFloat) -> some View {
+        Image(systemName: symbol)
+            .font(.system(size: size * 0.4, weight: .bold))
+            .foregroundStyle(.white)
+            .frame(width: size, height: size)
+            .background(Circle().fill(LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)))
+            .overlay(Circle().strokeBorder(.white.opacity(0.55), lineWidth: 1.5))
+            .shadow(color: (colors.first ?? .black).opacity(0.4), radius: 5, y: 2)
+    }
+
+    private func pick(_ id: String) {
+        guard id != ctx.choice, let c = activity.choices.first(where: { $0.id == id }) else { return }
+        SoundEngine.shared.ui(.glass, midi: 76 + (activity.choices.firstIndex(of: c) ?? 0) * 2, gain: 0.3)
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.7)) { ctx.choice = id }
     }
 
     private func syncSettings() {
@@ -242,9 +451,9 @@ struct PlayScreen: View {
                 .allowsHitTesting(false)
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 34, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 34, style: .continuous).strokeBorder(.white.opacity(0.5), lineWidth: 2))
-        .shadow(color: .black.opacity(0.3), radius: 18, y: 10)
+        .clipShape(RoundedRectangle(cornerRadius: isPhoneLayout ? 24 : 34, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: isPhoneLayout ? 24 : 34, style: .continuous).strokeBorder(.white.opacity(0.5), lineWidth: isPhoneLayout ? 1.5 : 2))
+        .shadow(color: .black.opacity(0.3), radius: isPhoneLayout ? 10 : 18, y: isPhoneLayout ? 5 : 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
