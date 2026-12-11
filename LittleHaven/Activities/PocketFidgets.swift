@@ -22,6 +22,7 @@ struct PocketFidgetsView: View {
         .onAppear {
             sim.reset(ctx.choice)
             registerTools()
+            SoundEngine.shared.setActivityAmbience([.night: 0.25])
         }
         .onChange(of: ctx.choice) { _, _ in
             sim.reset(ctx.choice)
@@ -103,6 +104,7 @@ private struct FidgetFinger {
     var wheel: Bool = false
     var lastAngle: CGFloat = 0
     var grabOffset: CGPoint = .zero
+    var level: Int = 0               // band stretch level last heard (for tension clicks)
 }
 
 private struct FidgetDome {
@@ -177,6 +179,10 @@ private final class FidgetSim {
     private var time: CGFloat = 0
     private var animT: CGFloat = 0
     private let throttle = Throttle()
+    private let domeStreak = SoundStreak(window: 0.9)
+    private var boardDone = true          // every dome the same way up (no cheer until it changes)
+    private var wheelWasSpinning = false
+    private var patternMatched = false
     private var fingers: [Int: FidgetFinger] = [:]
     private var sparks: [FidgetSpark] = []
     private var rings: [FidgetRing] = []
@@ -245,12 +251,17 @@ private final class FidgetSim {
         nextBand = 0
         nextLift = 0
         liftedOrder.removeAll()
+        boardDone = true
+        wheelWasSpinning = false
+        patternMatched = false
+        domeStreak.reset()
         needsLayout = true
     }
 
     func startFresh() {
         reset(choice)
         SoundEngine.shared.play(.glass, freq: Music.freq(79), gain: 0.2, pan: 0)
+        SoundEngine.shared.play(.whoosh, freq: 600, gain: 0.07, pan: 0, param: 0.5)
     }
 
     func releaseAllTouches() {
@@ -273,6 +284,7 @@ private final class FidgetSim {
         let dir: CGFloat = wheelVel < 0 ? -1 : 1
         wheelVel += push * dir
         wheelVel = clamp(wheelVel, -24, 24)
+        SoundEngine.shared.play(.whoosh, freq: 500, gain: 0.1, pan: 0, param: 0.6)
         if rings.count < 16 {
             rings.append(FidgetRing(center: wheelCenter, age: 0, hue: 0.12, radius: wheelR * 0.2))
         }
@@ -309,7 +321,10 @@ private final class FidgetSim {
                 let ty: CGFloat = size.height * 0.3
                 balls[i].liftTarget = CGPoint(x: tx, y: ty)
                 liftedOrder.append(i)
-                SoundEngine.shared.play(.whoosh, freq: 500, gain: 0.25, pan: panFor(balls[i].pos.x), param: 0.45)
+                SoundEngine.shared.play(.whoosh, freq: 500, gain: 0.2, pan: panFor(balls[i].pos.x), param: 0.45)
+                let t: CGFloat = clamp(1 - (balls[i].r - 30) / 40, 0, 1)
+                let midi = Music.pentatonicNote(t, base: 60, octaves: 2)
+                SoundEngine.shared.playLater(0.15, .kalimba, freq: Music.freq(midi), gain: 0.16, pan: panFor(balls[i].pos.x))
                 return
             }
         }
@@ -319,7 +334,8 @@ private final class FidgetSim {
         guard let i = liftedOrder.popLast(), balls.indices.contains(i) else { return }
         balls[i].lifted = false
         balls[i].vel = .zero
-        SoundEngine.shared.play(.pop, freq: Music.freq(67), gain: 0.2, pan: panFor(balls[i].pos.x))
+        SoundEngine.shared.play(.pop, freq: Music.freq(67), gain: 0.18, pan: panFor(balls[i].pos.x))
+        SoundEngine.shared.play(.whoosh, freq: 300, gain: 0.08, pan: panFor(balls[i].pos.x), param: 0.4)
     }
 
     func changeRandomTile() {
@@ -332,9 +348,17 @@ private final class FidgetSim {
         guard mode == .pops, !domes.isEmpty else { return }
         let anyOut = domes.contains { !$0.pressed }
         for i in domes.indices { domes[i].pressed = anyOut }
+        boardDone = true
+        // A quick ripple of clicks sweeps across the rows.
+        let denom: CGFloat = CGFloat(max(popRows - 1, 1))
+        for r in 0..<popRows {
+            let t: CGFloat = CGFloat(popRows - 1 - r) / denom
+            let m = Music.pentatonicNote(t, base: 60, octaves: 2) + (anyOut ? 12 : 0)
+            SoundEngine.shared.playLater(Double(r) * 0.045, .click, freq: Music.freq(m), gain: 0.3,
+                                         pan: CGFloat(r) / denom - 0.5)
+        }
         let midi = anyOut ? 79 : 67
-        SoundEngine.shared.play(.click, freq: Music.freq(midi), gain: 0.5, pan: 0)
-        SoundEngine.shared.play(.pop, freq: Music.freq(midi + 5), gain: 0.18, pan: 0)
+        SoundEngine.shared.playLater(Double(popRows) * 0.045, .pop, freq: Music.freq(midi), gain: 0.16, pan: 0)
         if rings.count < 16 {
             rings.append(FidgetRing(center: CGPoint(x: popBoard.midX, y: popBoard.midY), age: 0, hue: 0.9,
                                     radius: min(popBoard.width, popBoard.height) * 0.3))
@@ -522,9 +546,28 @@ private final class FidgetSim {
             let damp: CGFloat = motion > 0 ? 0.988 : 0.9
             wheelVel *= damp
             if abs(wheelVel) < 0.03 { wheelVel = 0 }
+            if abs(wheelVel) > 2.5 { wheelWasSpinning = true }
+            if wheelVel == 0 && wheelWasSpinning {
+                wheelWasSpinning = false
+                wheelSettled()
+            }
         }
         checkWheelTick()
         pointerKick *= 0.86
+    }
+
+    /// The wheel comes to rest: the winning segment sings its note.
+    private func wheelSettled() {
+        let seg: CGFloat = .pi * 2 / 8
+        let s = Int((wheelAngle / seg).rounded(.down))
+        let idx = ((s % 8) + 8) % 8
+        let midi = Music.pentatonicNote(CGFloat(idx) / 7, base: 72, octaves: 1)
+        let pan = panFor(wheelCenter.x)
+        SoundEngine.shared.play(.kalimba, freq: Music.freq(midi), gain: 0.3, pan: pan)
+        SoundEngine.shared.playLater(0.1, .shimmer, freq: Music.freq(midi + 12), gain: 0.08, pan: -pan)
+        if rings.count < 16 {
+            rings.append(FidgetRing(center: wheelCenter, age: 0, hue: 0.12, radius: wheelR * 0.25))
+        }
     }
 
     private func checkWheelTick() {
@@ -534,10 +577,21 @@ private final class FidgetSim {
             let forward = s > wheelSegment
             wheelSegment = s
             pointerKick = forward ? -1 : 1
-            if throttle.allow("wheel.tick", gap: 0.035) {
+            // Ticks follow the wheel's speed: slow clacks are soft and woody, fast spins are lighter and brighter.
+            let sp: CGFloat = abs(wheelHeldBy != nil ? wheelHeldVel : wheelVel)
+            let fast: CGFloat = clamp(sp / 14, 0, 1)
+            if throttle.allow("wheel.tick", gap: 0.04) {
                 let idx = ((s % 8) + 8) % 8
                 let midi = Music.pentatonicNote(CGFloat(idx) / 7, base: 72, octaves: 1)
-                SoundEngine.shared.play(.tick, freq: Music.freq(midi), gain: 0.45, pan: 0)
+                let gain = Float(0.2 + 0.2 * fast)
+                SoundEngine.shared.play(.tick, freq: Music.freq(midi), gain: gain, pan: 0)
+                if fast < 0.3 {
+                    SoundEngine.shared.play(.tok, freq: Music.freq(midi - 12), gain: 0.12, pan: 0)
+                }
+            }
+            if fast > 0.5 && throttle.allow("wheel.whirr", gap: 0.5) {
+                SoundEngine.shared.play(.whoosh, freq: Float(300 + 400 * fast), gain: Float(0.03 + 0.05 * fast),
+                                        pan: 0, param: 0.6)
             }
         }
     }
@@ -688,8 +742,13 @@ private final class FidgetSim {
         let r = balls[i].r
         let t: CGFloat = clamp(1 - (r - 30) / 40, 0, 1)
         let midi = Music.pentatonicNote(t, base: 48, octaves: 2)
-        let gain = Float(clamp(speed / 1400, 0.08, 0.8))
-        SoundEngine.shared.play(.thump, freq: Music.freq(midi), gain: gain, pan: panFor(balls[i].pos.x))
+        let gain = Float(clamp(speed / 1400, 0.08, 0.7))
+        let pan = panFor(balls[i].pos.x)
+        SoundEngine.shared.play(.thump, freq: Music.freq(midi), gain: gain, pan: pan)
+        // Harder bounces add a soft rubbery "tok" an octave up, so the size and pitch read on small speakers.
+        if speed > 700 {
+            SoundEngine.shared.play(.tok, freq: Music.freq(midi + 12), gain: gain * 0.25, pan: pan)
+        }
     }
 
     private func stepTiles(_ dt: CGFloat) {
@@ -793,10 +852,33 @@ private final class FidgetSim {
         let baseMidi = Music.pentatonicNote(t, base: 60, octaves: 2)
         let pan = panFor(d.center.x)
         if throttle.allow("dome", gap: 0.025) {
-            let midi = d.pressed ? baseMidi + 12 : baseMidi
-            SoundEngine.shared.play(.click, freq: Music.freq(midi), gain: 0.55, pan: pan)
-            SoundEngine.shared.play(.pop, freq: Music.freq(baseMidi + 12), gain: 0.12, pan: pan)
+            if d.pressed {
+                // Pushing a dome in: a bright click with a little pop of air.
+                SoundEngine.shared.play(.click, freq: Music.freq(baseMidi + 12), gain: 0.5, pan: pan)
+                SoundEngine.shared.play(.pop, freq: Music.freq(baseMidi + 12), gain: 0.12, pan: pan)
+            } else {
+                // Popping it back out: a softer, rounder, woody click.
+                SoundEngine.shared.play(.click, freq: Music.freq(baseMidi), gain: 0.36, pan: pan)
+                SoundEngine.shared.play(.tok, freq: Music.freq(baseMidi), gain: 0.16, pan: pan)
+            }
             Haptics.tap()
+            // Swiping through many domes climbs a quiet sparkle up the scale.
+            let st = domeStreak.hit()
+            if st >= 2 && throttle.allow("dome.combo", gap: 0.09) {
+                SoundEngine.shared.comboNote(st - 2, base: 84, span: 10, kind: .sparkle, gain: 0.06, pan: pan)
+            }
+        }
+        // Finishing the board (every dome the same way) gets a small cheer.
+        if let first = domes.first {
+            let allSame: Bool = domes.allSatisfy { $0.pressed == first.pressed }
+            if allSame && !boardDone {
+                SoundEngine.shared.celebrate(base: 72, pan: 0)
+                if rings.count < 16 {
+                    rings.append(FidgetRing(center: CGPoint(x: popBoard.midX, y: popBoard.midY), age: 0, hue: 0.15,
+                                            radius: min(popBoard.width, popBoard.height) * 0.35))
+                }
+            }
+            boardDone = allSame
         }
         let hue = FidgetSim.popHues[d.row % FidgetSim.popHues.count]
         if rings.count < 16 {
@@ -814,8 +896,15 @@ private final class FidgetSim {
         wheelHeldBy = e.id
         f.wheel = true
         f.lastAngle = atan2(d.y, d.x)
+        if abs(wheelVel) > 2 {
+            // Catching a spinning wheel: a soft wooden stop.
+            SoundEngine.shared.play(.tok, freq: Music.freq(60), gain: 0.2, pan: panFor(e.point.x))
+        } else if throttle.allow("wheel.grab", gap: 0.1) {
+            SoundEngine.shared.play(.tok, freq: Music.freq(67), gain: 0.12, pan: panFor(e.point.x))
+        }
         wheelVel = 0
         wheelHeldVel = 0
+        wheelWasSpinning = false
     }
 
     private func wheelMoved(_ e: TouchEvent, _ f: inout FidgetFinger) {
@@ -840,6 +929,10 @@ private final class FidgetSim {
         let still = e.time - f.lastTime > 0.12
         wheelVel = still ? 0 : clamp(wheelHeldVel, -24, 24)
         wheelHeldVel = 0
+        if abs(wheelVel) > 6 {
+            let fast: CGFloat = clamp(abs(wheelVel) / 24, 0, 1)
+            SoundEngine.shared.play(.whoosh, freq: Float(400 + 400 * fast), gain: Float(0.06 + 0.06 * fast), pan: 0, param: 0.6)
+        }
     }
 
     // Bands
@@ -892,6 +985,14 @@ private final class FidgetSim {
         guard bands.indices.contains(i), bands[i].held == e.id else { return }
         let mid = bands[i].a.lerp(to: bands[i].b, 0.5)
         bands[i].disp = clampDisp(i, e.point - mid)
+        // Stretching further: tiny tension clicks climb the scale.
+        let stretch: CGFloat = min(bands[i].disp.length / max(bandMax, 1), 1)
+        let lvl: Int = Int(stretch * 4)
+        if lvl > f.level && throttle.allow("band.creak", gap: 0.06) {
+            let m = Music.pentatonicShift(FidgetSim.bandMidis[i] - 12, by: lvl)
+            SoundEngine.shared.play(.click, freq: Music.freq(m), gain: 0.07 + 0.02 * Float(lvl), pan: panFor(e.point.x))
+        }
+        f.level = lvl
     }
 
     private func bandsEnded(_ e: TouchEvent, _ f: FidgetFinger) {
@@ -904,8 +1005,15 @@ private final class FidgetSim {
     private func releaseBand(_ i: Int, at p: CGPoint) {
         let stretch: CGFloat = min(bands[i].disp.length / max(bandMax, 1), 1)
         guard stretch > 0.06 else { return }
-        let gain = Float(0.2 + 0.6 * stretch)
-        SoundEngine.shared.play(.twang, freq: Music.freq(FidgetSim.bandMidis[i]), gain: gain, pan: panFor(p.x))
+        let gain = Float(0.2 + 0.5 * stretch)
+        // More stretch = a higher note (still in key) and a bigger bend.
+        let midi = Music.pentatonicShift(FidgetSim.bandMidis[i], by: Int(stretch * 2.99))
+        let pan = panFor(p.x)
+        SoundEngine.shared.play(.twang, freq: Music.freq(midi), gain: gain, pan: pan, param: Float(stretch))
+        if stretch > 0.6 {
+            SoundEngine.shared.play(.thump, freq: Music.freq(midi - 24), gain: Float(0.1 + 0.15 * stretch), pan: pan)
+            SoundEngine.shared.playLater(0.05, .sparkle, freq: Music.freq(midi + 12), gain: 0.06, pan: -pan)
+        }
         let hue = FidgetSim.bandHues[i]
         let mid = bands[i].a.lerp(to: bands[i].b, 0.5)
         let peak = CGPoint(x: mid.x + bands[i].disp.x, y: mid.y + bands[i].disp.y)
@@ -931,7 +1039,11 @@ private final class FidgetSim {
                 f.ball = i
                 f.grabOffset = b.pos - e.point
                 if throttle.allow("ball.grab", gap: 0.05) {
-                    SoundEngine.shared.play(.pop, freq: Music.freq(72), gain: 0.18, pan: panFor(b.pos.x))
+                    SoundEngine.shared.play(.pop, freq: Music.freq(72), gain: 0.16, pan: panFor(b.pos.x))
+                    // A soft squeeze, deeper for bigger balls.
+                    let t: CGFloat = clamp(1 - (b.r - 30) / 40, 0, 1)
+                    let midi = Music.pentatonicNote(t, base: 48, octaves: 2)
+                    SoundEngine.shared.play(.squish, freq: Music.freq(midi + 12), gain: 0.1, pan: panFor(b.pos.x), param: 0.16)
                 }
                 Haptics.tap()
                 if rings.count < 16 {
@@ -966,6 +1078,11 @@ private final class FidgetSim {
             let l = v.length
             if l > 2600 { v = v * (2600 / l) }
             balls[i].vel = v
+            if l > 700 {
+                let fast: CGFloat = clamp(l / 2600, 0, 1)
+                SoundEngine.shared.play(.whoosh, freq: Float(350 + 450 * fast), gain: Float(0.05 + 0.07 * fast),
+                                        pan: panFor(balls[i].pos.x), param: 0.45)
+            }
         } else {
             balls[i].vel = .zero
         }
@@ -1016,8 +1133,21 @@ private final class FidgetSim {
         let center = tileCenter(i)
         if throttle.allow("tile", gap: 0.04) {
             let denom: CGFloat = CGFloat(max(tileCols - 1, 1))
-            let midi = Music.pentatonicNote(CGFloat(tiles[i].col) / denom, base: 60, octaves: 2)
-            SoundEngine.shared.play(.marimba, freq: Music.freq(midi), gain: 0.5, pan: panFor(center.x))
+            let colMidi = Music.pentatonicNote(CGFloat(tiles[i].col) / denom, base: 60, octaves: 2)
+            // Higher rows sit a step higher; each pattern has its own little instrument.
+            let midi = Music.pentatonicShift(colMidi, by: max(tileRows - 1 - tiles[i].row, 0))
+            let kinds: [VoiceKind] = [.marimba, .kalimba, .glass, .harp, .tok]
+            let gains: [Float] = [0.5, 0.4, 0.24, 0.4, 0.34]
+            let k = ((tiles[i].pattern - 1) % kinds.count + kinds.count) % kinds.count
+            SoundEngine.shared.play(kinds[k], freq: Music.freq(midi), gain: gains[k], pan: panFor(center.x))
+        }
+        // Every tile showing the same pattern: a small cheer.
+        if let first = tiles.first {
+            let allSame: Bool = first.pattern != 0 && tiles.allSatisfy { $0.pattern == first.pattern }
+            if allSame && !patternMatched {
+                SoundEngine.shared.celebrate(base: 72, pan: 0)
+            }
+            patternMatched = allSame
         }
         burst(at: center, hue: h, count: 4, speed: 110)
     }

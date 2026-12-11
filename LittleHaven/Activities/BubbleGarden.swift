@@ -21,7 +21,10 @@ struct BubbleGardenView: View {
         .overlay(MultiTouchLayer { e in
             if !ctx.paused { sim.touch(e, ctx: ctx) }
         })
-        .onAppear { registerTools() }
+        .onAppear {
+            registerTools()
+            SoundEngine.shared.setActivityAmbience([.birds: 0.4, .wind: 0.18])
+        }
         .onChange(of: ctx.choice) { _, _ in
             sim.reset()
             registerTools()
@@ -153,6 +156,7 @@ private final class BubbleSim {
     private var clouds: [BubbleCloud] = []
 
     private let throttle = Throttle()
+    private let popStreak = SoundStreak(window: 1.3)
     private let maxBubbles: Int = 30
     private let maxDrops: Int = 320
     private let maxFlashes: Int = 24
@@ -181,6 +185,10 @@ private final class BubbleSim {
     func clearAll() {
         for b in bubbles {
             addFlash(at: b.pos, radius: b.radius * 0.6, hue: b.hue)
+        }
+        if !bubbles.isEmpty {
+            SoundEngine.shared.play(.whoosh, freq: 520, gain: 0.12, pan: 0, param: 0.7)
+            SoundEngine.shared.play(.fizz, freq: 1800, gain: 0.16, pan: 0, param: 0.6)
         }
         bubbles.removeAll()
         touches.removeAll()
@@ -358,12 +366,23 @@ private final class BubbleSim {
                     if throttle.allow("bubbles.grow.\(tid)", gap: 0.35) {
                         let midi: Int = Music.pentatonicNote(CGFloat(stepIndex) / 8, base: 60, octaves: 2)
                         SoundEngine.shared.play(.sparkle, freq: Music.freq(midi), gain: 0.12, pan: panFor(b.pos))
+                        // A soft airy swell under each growth step, like breath filling the bubble.
+                        SoundEngine.shared.play(.shimmer, freq: Music.freq(midi), gain: 0.05, pan: -panFor(b.pos) * 0.5)
                     }
                 }
             case .hold:
                 let elapsed: CGFloat = t - tr.start
                 let prog: CGFloat = clamp(elapsed / holdTime, 0, 1)
                 bubbles[i].holdProgress = prog
+                // Holding a giant bubble climbs two gentle notes before it pops.
+                let holdStep: Int = Int(prog * 3)
+                if holdStep > tr.toneStep && holdStep < 3 {
+                    var updated = tr
+                    updated.toneStep = holdStep
+                    touches[tid] = updated
+                    let midi: Int = Music.pentatonicStep(2 + holdStep * 2, base: 72)
+                    SoundEngine.shared.play(.sparkle, freq: Music.freq(midi), gain: 0.09, pan: panFor(bubbles[i].pos))
+                }
                 if prog >= 1 {
                     var updated = tr
                     updated.kind = .none
@@ -532,9 +551,24 @@ private final class BubbleSim {
             let frac: CGFloat = clamp(b.radius / max(maxRadius, 1), 0, 1)
             let midi: Int = Music.pentatonicNote(1 - frac, base: 48, octaves: 3)
             let pan: CGFloat = panFor(b.pos)
-            SoundEngine.shared.play(.pop, freq: Music.freq(midi), gain: 0.6, pan: pan)
-            let sparkleMidi: Int = Music.randomPentatonic(base: 84, octaves: 1)
-            SoundEngine.shared.play(.sparkle, freq: Music.freq(sparkleMidi), gain: 0.12, pan: pan)
+            let engine = SoundEngine.shared
+            engine.play(.pop, freq: Music.freq(midi), gain: 0.55, pan: pan)
+            // Wet spray: a short fizz, longer for bigger bubbles.
+            engine.play(.fizz, freq: Music.freq(midi + 24), gain: Float(0.08 + 0.1 * frac), pan: pan,
+                        param: Float(0.2 + 0.35 * frac))
+            // Quick pops in a row climb the scale; every fifth in a row gets a little cheer.
+            let streak: Int = popStreak.hit()
+            engine.comboNote(streak, base: 72, span: 10, kind: .sparkle, gain: 0.13, pan: pan)
+            if streak > 0 && streak % 5 == 0 {
+                engine.playLater(0.08, .kalimba, freq: Music.freq(Music.pentatonicStep(min(streak, 10) + 2, base: 72)),
+                                 gain: 0.22, pan: -pan * 0.5)
+                engine.playLater(0.16, .shimmer, freq: Music.freq(Music.pentatonicStep(min(streak, 10) + 5, base: 72)),
+                                 gain: 0.1, pan: pan * 0.5)
+            }
+            if mode == .giant || frac > 0.75 {
+                // Big bubbles land with a soft, round boom.
+                engine.play(.boom, freq: Music.freq(midi - 12), gain: Float(0.18 + 0.12 * frac), pan: pan * 0.5)
+            }
         }
     }
 
@@ -552,6 +586,7 @@ private final class BubbleSim {
         spawnBubble(at: p, radius: r)
         let midi: Int = Music.randomPentatonic(base: 79, octaves: 1)
         SoundEngine.shared.play(.sparkle, freq: Music.freq(midi), gain: 0.1, pan: panFor(p))
+        SoundEngine.shared.play(.plink, freq: Music.freq(midi - 12), gain: 0.16, pan: panFor(p))
     }
 
     func popOne() {
@@ -599,14 +634,28 @@ private final class BubbleSim {
                     bubbles[i].appear = 0.5
                 }
                 touches[e.id] = BubbleTouch(kind: .grow, bubbleID: id, point: e.point, start: t)
+                // A little "bloop" as a new bubble starts on the wand.
+                if throttle.allow("bubbles.start", gap: 0.08) {
+                    SoundEngine.shared.play(.plink, freq: Music.freq(Music.randomPentatonic(base: 60, octaves: 1)),
+                                            gain: 0.18, pan: panFor(e.point))
+                }
             case .gentle:
                 let r: CGFloat = min(size.width, size.height) * rand(0.022, 0.035)
                 spawnBubble(at: CGPoint(x: e.point.x, y: e.point.y - r), radius: r)
                 addFlash(at: e.point, radius: 14, hue: hueCursor)
                 touches[e.id] = BubbleTouch(kind: .none, bubbleID: -1, point: e.point, start: t)
+                if throttle.allow("bubbles.start", gap: 0.08) {
+                    let tt: CGFloat = 1 - clamp(e.point.y / max(size.height, 1), 0, 1)
+                    let midi: Int = Music.pentatonicNote(tt, base: 72, octaves: 1)
+                    SoundEngine.shared.play(.plink, freq: Music.freq(midi), gain: 0.16, pan: panFor(e.point))
+                }
             case .giant:
                 addFlash(at: e.point, radius: 22, hue: hueCursor + 0.3)
                 touches[e.id] = BubbleTouch(kind: .none, bubbleID: -1, point: e.point, start: t)
+                if throttle.allow("bubbles.start", gap: 0.08) {
+                    SoundEngine.shared.play(.plink, freq: Music.freq(Music.randomPentatonic(base: 60, octaves: 1)),
+                                            gain: 0.13, pan: panFor(e.point))
+                }
             }
         case .moved:
             guard var tr = touches[e.id] else { return }
@@ -617,6 +666,10 @@ private final class BubbleSim {
                     if d > max(bubbles[i].radius * 1.2, 40) {
                         bubbles[i].heldBy = nil
                         tr.kind = .none
+                        // Slipping off a giant bubble lets it go with a soft, falling tone.
+                        if throttle.allow("bubbles.slip", gap: 0.2) {
+                            SoundEngine.shared.play(.glass, freq: Music.freq(67), gain: 0.08, pan: panFor(e.point))
+                        }
                     }
                 } else {
                     tr.kind = .none
@@ -629,6 +682,12 @@ private final class BubbleSim {
                 if tr.kind == .grow {
                     bubbles[i].attachedTo = nil
                     bubbles[i].vel = CGPoint(x: rand(-8, 8), y: -25 * motion)
+                    // Letting go: the bubble floats off with an airy lift and a high note sized to the bubble.
+                    let frac: CGFloat = clamp(bubbles[i].radius / max(maxRadius, 1), 0, 1)
+                    let pan: CGFloat = panFor(bubbles[i].pos)
+                    let midi: Int = Music.pentatonicNote(1 - frac, base: 72, octaves: 2)
+                    SoundEngine.shared.play(.whoosh, freq: 700, gain: Float(0.05 + 0.06 * frac), pan: pan, param: 0.6)
+                    SoundEngine.shared.play(.kalimba, freq: Music.freq(midi), gain: 0.2, pan: pan)
                 }
                 if bubbles[i].heldBy == e.id { bubbles[i].heldBy = nil }
             }

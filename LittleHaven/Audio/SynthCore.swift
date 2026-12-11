@@ -2,6 +2,7 @@ import Foundation
 import os
 
 /// Every sound in Little Haven is synthesized live. Nothing is a recording.
+/// New cases are always appended so existing raw values never change.
 enum VoiceKind: Int32 {
     case bell = 0      // crystal chime (FM bell)
     case marimba       // wooden keys
@@ -10,14 +11,20 @@ enum VoiceKind: Int32 {
     case sparkle       // bright tiny bell
     case pop           // bubble pop
     case drop          // water droplet "bloop"
-    case grain         // sand grain hiss
-    case squish        // slime squelch
+    case grain         // sand grain hiss (param = duration, default 0.12 s)
+    case squish        // slime squelch (param = duration)
     case click         // fidget dome click
-    case twang         // elastic band
+    case twang         // elastic band (param = stretch 0...1, more stretch = more bend)
     case tick          // wheel tick
     case whoosh        // airy swish (param = duration)
     case thump         // soft ball bounce
     case glass         // UI chime
+    case kalimba       // soft thumb piano
+    case plink         // water plink: a tiny bubble that glides up onto its note
+    case shimmer       // glassy shimmer cluster with a soft swell
+    case tok           // soft wooden "tok"
+    case boom          // gentle low boom for big moments (with an octave small speakers can play)
+    case fizz          // tiny bubbly fizz (param = duration, default 0.6 s)
 }
 
 struct VoiceEvent {
@@ -28,9 +35,9 @@ struct VoiceEvent {
     var param: Float = 0
 }
 
-/// Continuous soundscapes.
+/// Continuous soundscapes. New cases are appended (musicBed keeps its raw value).
 enum AmbienceKind: Int, CaseIterable {
-    case rain = 0, wind, brook, birds, crickets, river, musicBed
+    case rain = 0, wind, brook, birds, crickets, river, musicBed, pond, night
 }
 
 private let TAU: Float = 2 * .pi
@@ -48,8 +55,19 @@ struct Voice {
     var ph1: Float = 0
     var ph2: Float = 0
     var ph3: Float = 0
+    var ph4: Float = 0
+    var ph5: Float = 0
     var lp: Float = 0
     var bp: Float = 0
+    var lpB: Float = 0
+    var bpB: Float = 0
+    var toneLp: Float = 0      // gentle output smoothing filter state
+    var toneK: Float = 1       // its coefficient (1 = fully open)
+    var side: Float = 0        // stereo "side" signal of the last sample (already gain-scaled)
+    var bright: Float = 1      // per-hit timbre variation, around 1
+    var aux: Float = 0
+    var aux2: Float = 0
+    var k1: Float = 0
     var ksN: Int32 = 2
     var ksPos: Int32 = 0
     var rng: UInt32 = 1
@@ -80,9 +98,9 @@ final class SynthCore {
     let sr: Float
     let dt: Float
 
-    static let maxVoices = 40
+    static let maxVoices = 48
     static let ksLen = 2048
-    static let queueCap = 96
+    static let queueCap = 128
     static let ambCount = AmbienceKind.allCases.count
     static let toneSlots = 5
 
@@ -96,6 +114,8 @@ final class SynthCore {
     private let toneOnLocal: UnsafeMutablePointer<Float>
     private let toneMidiLocal: UnsafeMutablePointer<Float>
     private static let bedNotes: [Float] = [523.25, 587.33, 659.25, 783.99, 880.0, 1046.5, 1174.66]
+    private static let pondNotes: [Float] = [392.0, 440.0, 523.25, 587.33, 659.25, 783.99]
+    private static let nightNotes: [Float] = [1046.5, 1174.66, 1318.51, 1567.98, 1760.0, 2093.0]
 
     // Mailbox (guarded by lock)
     private let lock: UnsafeMutablePointer<os_unfair_lock>
@@ -114,6 +134,11 @@ final class SynthCore {
     private var ambGain: Float = 1
     private var master: Float = 0.75
 
+    // Soft master limiter (audio thread)
+    private var limEnv: Float = 0
+    private let limRelease: Float
+    private let limThreshold: Float = 0.62
+
     // Ambience state (audio thread)
     private var rainA: Float = 0, rainB: Float = 0, rainC: Float = 0, rainD: Float = 0
     private var dropEnv: Float = 0, dropPh: Float = 0, dropF: Float = 2000, dropPan: Float = 0
@@ -126,6 +151,13 @@ final class SynthCore {
     private var birdWait: Int = 20000, birdNotes = 0, birdT: Float = 0, birdF: Float = 3000, birdPh: Float = 0, birdPan: Float = 0
     private var crPh1: Float = 0, crPh2: Float = 0, crPulse1: Float = 0, crPulse2: Float = 0.3, crCycle1: Float = 0, crCycle2: Float = 0.45
     private var riverLp: Float = 0, riverLp2: Float = 0, riverLpR: Float = 0, riverSwell: Float = 0
+    private var pondLp: Float = 0, pondLp2: Float = 0, pondLpR: Float = 0, pondLpR2: Float = 0
+    private var pondSwell: Float = 0, pondSwell2: Float = 0.5
+    private var pondWait: Int = 30000
+    private var nightPh1: Float = 0, nightPh2: Float = 0, nightPh3: Float = 0, nightPh4: Float = 0, nightLfo: Float = 0
+    private var nightAirLp: Float = 0, nightAirBp: Float = 0, nightAirLpR: Float = 0, nightAirBpR: Float = 0
+    private let nightAirF1: Float
+    private var nightWait: Int = 60000
     private var bedF: [Float] = [130.81, 196.0, 329.63]
     private var bedTarget: [Float] = [130.81, 196.0, 329.63]
     private var bedPh: [Float] = [0, 0, 0, 0, 0, 0]
@@ -145,6 +177,8 @@ final class SynthCore {
     init(sampleRate: Float) {
         sr = sampleRate
         dt = 1 / sampleRate
+        limRelease = 1 - expf(-1 / (0.25 * sampleRate))
+        nightAirF1 = 2 * sinf(Float.pi * 2600 / sampleRate)
         voices = .allocate(capacity: SynthCore.maxVoices)
         voices.initialize(repeating: Voice(), count: SynthCore.maxVoices)
         ks = .allocate(capacity: SynthCore.maxVoices * SynthCore.ksLen)
@@ -235,10 +269,17 @@ final class SynthCore {
             if toneOnLocal[s] > 0.5 {
                 toneCounter[s] -= frames
                 if toneCounter[s] <= 0 {
-                    toneCounter[s] = period + s * Int(sr * 0.37)
+                    toneCounter[s] = period + s * Int(sr * 0.37) + Int(noise(&rng) * sr * 0.25)
                     let f = 440 * powf(2, (toneMidiLocal[s] - 69) / 12)
-                    start(VoiceEvent(kind: .pad, freq: f, gain: 0.55, pan: Float(s - 2) * 0.35, param: 0))
-                    start(VoiceEvent(kind: .bell, freq: f * 2, gain: 0.16, pan: Float(2 - s) * 0.3, param: 0))
+                    start(VoiceEvent(kind: .pad, freq: f, gain: 0.5, pan: Float(s - 2) * 0.35, param: 0))
+                    if unit(&rng) > 0.5 {
+                        start(VoiceEvent(kind: .bell, freq: f * 2, gain: 0.15, pan: Float(2 - s) * 0.3, param: 0))
+                    } else {
+                        start(VoiceEvent(kind: .kalimba, freq: f * 2, gain: 0.24, pan: Float(2 - s) * 0.3, param: 0))
+                    }
+                    if unit(&rng) < 0.2 {
+                        start(VoiceEvent(kind: .shimmer, freq: f * 4, gain: 0.06, pan: noise(&rng) * 0.6, param: 0))
+                    }
                 }
             } else {
                 toneCounter[s] = s * Int(sr * 0.21)
@@ -259,7 +300,36 @@ final class SynthCore {
                 let notes = SynthCore.bedNotes
                 let f = notes[Int(unit(&rng) * Float(notes.count - 1) + 0.5)]
                 let amb = ambCur[AmbienceKind.musicBed.rawValue]
-                start(VoiceEvent(kind: unit(&rng) > 0.4 ? .bell : .harp, freq: f, gain: 0.22 * amb, pan: noise(&rng) * 0.7, param: 0))
+                let r = unit(&rng)
+                let kind: VoiceKind = r < 0.4 ? .bell : (r < 0.7 ? .harp : .kalimba)
+                let g: Float = kind == .kalimba ? 0.28 : 0.22
+                start(VoiceEvent(kind: kind, freq: f, gain: g * amb, pan: noise(&rng) * 0.7, param: 0))
+            }
+        }
+
+        // Pond: occasional soft plinks over the lapping water
+        let pondLevel = ambCur[AmbienceKind.pond.rawValue]
+        if pondLevel > 0.02 {
+            pondWait -= frames
+            if pondWait <= 0 {
+                pondWait = Int(sr * (1.4 + unit(&rng) * 3.4))
+                let notes = SynthCore.pondNotes
+                let f = notes[Int(unit(&rng) * Float(notes.count - 1) + 0.5)]
+                start(VoiceEvent(kind: .plink, freq: f, gain: 0.16 * pondLevel, pan: noise(&rng) * 0.8, param: 0))
+            }
+        }
+
+        // Night: rare, faraway twinkles
+        let nightLevel = ambCur[AmbienceKind.night.rawValue]
+        if nightLevel > 0.02 {
+            nightWait -= frames
+            if nightWait <= 0 {
+                nightWait = Int(sr * (2.8 + unit(&rng) * 5.5))
+                let notes = SynthCore.nightNotes
+                let f = notes[Int(unit(&rng) * Float(notes.count - 1) + 0.5)]
+                let kind: VoiceKind = unit(&rng) > 0.5 ? .sparkle : .shimmer
+                let g: Float = kind == .sparkle ? 0.07 : 0.09
+                start(VoiceEvent(kind: kind, freq: f, gain: g * nightLevel, pan: noise(&rng) * 0.8, param: 0))
             }
         }
 
@@ -274,8 +344,9 @@ final class SynthCore {
             var r: Float = 0
             for vi in 0..<SynthCore.maxVoices where voices[vi].active {
                 let s = sample(&voices[vi], vi, ks)
-                l += s * voices[vi].panL
-                r += s * voices[vi].panR
+                let sd = voices[vi].side
+                l += (s + sd) * voices[vi].panL
+                r += (s - sd) * voices[vi].panR
             }
             l *= voiceGain
             r *= voiceGain
@@ -286,10 +357,22 @@ final class SynthCore {
             l += al * ambGain
             r += ar * ambGain
 
-            l = tanhf(l * master)
-            r = tanhf(r * master)
-            left[f] = l
-            right[f] = r
+            // Soft limiter: fast attack, slow release, so a crowd of voices gets quieter instead of distorting.
+            l *= master
+            r *= master
+            let peak = max(fabsf(l), fabsf(r))
+            if peak > limEnv {
+                limEnv += (peak - limEnv) * 0.3
+            } else {
+                limEnv += (peak - limEnv) * limRelease
+            }
+            if limEnv > limThreshold {
+                let g = limThreshold / limEnv
+                l *= g
+                r *= g
+            }
+            left[f] = tanhf(l)
+            right[f] = tanhf(r)
         }
     }
 
@@ -305,46 +388,74 @@ final class SynthCore {
         }
         if idx < 0 { idx = oldestIdx }
 
+        rng = rng &* 1664525 &+ 1013904223
         var v = Voice()
+        v.rng = rng | 1
+
+        // Light per-hit variation so repeated taps never sound identical.
+        let jPitch = noise(&v.rng)
+        let jGain = noise(&v.rng)
+        let jTone = noise(&v.rng)
+        let jPan = noise(&v.rng)
+        let pitchJitter: Float
+        switch e.kind {
+        case .pop, .drop, .grain, .squish, .click, .tick, .whoosh, .thump, .tok, .fizz, .boom:
+            pitchJitter = 0.022            // untuned-ish sounds: a little more life
+        default:
+            pitchJitter = 0.0023           // about 4 cents: musical notes stay in key
+        }
         v.active = true
         v.kind = e.kind.rawValue
-        v.freq = max(20, e.freq)
-        v.gain = e.gain
+        v.freq = max(20, e.freq * (1 + jPitch * pitchJitter))
+        v.gain = max(0, e.gain) * (1 + jGain * 0.08)
+        v.bright = 1 + jTone * 0.15
         v.param = e.param
-        let p = min(1, max(-1, e.pan))
+        let p = min(1, max(-1, e.pan + jPan * 0.04))
         let ang = (p + 1) * .pi / 4
         v.panL = cosf(ang)
         v.panR = sinf(ang)
-        rng = rng &* 1664525 &+ 1013904223
-        v.rng = rng | 1
 
+        var toneHz: Float = 8000
         switch e.kind {
-        case .bell: v.dur = 4.5
-        case .marimba: v.dur = 1.8
+        case .bell: v.dur = 4.5; toneHz = 9000
+        case .marimba: v.dur = 1.8; toneHz = 7000
         case .harp:
             v.dur = 3.6
+            toneHz = 5200
             let len = Int32(min(Float(SynthCore.ksLen - 1), max(2, sr / v.freq)))
             v.ksN = len
             let base = idx * SynthCore.ksLen
+            let sm: Float = min(0.6, max(0.3, 0.45 * (2 - v.bright)))
             var last: Float = 0
             for i in 0..<Int(len) {
                 let x = noise(&v.rng)
-                last = last * 0.45 + x * 0.55
+                last = last * sm + x * (1 - sm)
                 ks[base + i] = last
             }
-        case .pad: v.dur = 5.5
-        case .sparkle: v.dur = 1.6
-        case .pop: v.dur = 0.28
-        case .drop: v.dur = 0.55
-        case .grain: v.dur = 0.12
-        case .squish: v.dur = e.param > 0 ? e.param : 0.42
-        case .click: v.dur = 0.16
-        case .twang: v.dur = 2.0
-        case .tick: v.dur = 0.05
-        case .whoosh: v.dur = e.param > 0 ? e.param : 0.6
-        case .thump: v.dur = 0.4
-        case .glass: v.dur = 2.4
+        case .pad: v.dur = 5.5; toneHz = 3200
+        case .sparkle: v.dur = 1.6; toneHz = 8000
+        case .pop: v.dur = 0.3; toneHz = 6500
+        case .drop: v.dur = 0.6; toneHz = 6000
+        case .grain: v.dur = e.param > 0 ? e.param : 0.12; toneHz = 9000
+        case .squish: v.dur = e.param > 0 ? e.param : 0.42; toneHz = 3500
+        case .click: v.dur = 0.18; toneHz = 5000
+        case .twang: v.dur = 2.2; toneHz = 5000
+        case .tick: v.dur = 0.06; toneHz = 5500
+        case .whoosh: v.dur = e.param > 0 ? e.param : 0.6; toneHz = 9000
+        case .thump: v.dur = 0.45; toneHz = 2500
+        case .glass: v.dur = 2.4; toneHz = 8500
+        case .kalimba: v.dur = 2.6; toneHz = 6000
+        case .plink: v.dur = 0.4; toneHz = 7000
+        case .shimmer: v.dur = 3.2; toneHz = 9000
+        case .tok: v.dur = 0.28; toneHz = 4500
+        case .boom: v.dur = 2.4; toneHz = 1800
+        case .fizz:
+            v.dur = e.param > 0 ? e.param : 0.6
+            toneHz = 7000
+            v.aux = 0
+            v.k1 = expf(-dt / 0.007)
         }
+        v.toneK = min(1, 1 - expf(-TAU * toneHz * v.bright / sr))
         voices[idx] = v
     }
 
@@ -355,103 +466,249 @@ final class SynthCore {
         v.lp += f1 * v.bp
     }
 
+    @inline(__always) private func svfB(_ v: inout Voice, _ x: Float, _ fc: Float, _ q: Float) {
+        let f1 = min(1.3, 2 * sinf(.pi * min(fc, sr * 0.2) / sr))
+        let hp = x - v.lpB - q * v.bpB
+        v.bpB += f1 * hp
+        v.lpB += f1 * v.bpB
+    }
+
     @inline(__always) private func sample(_ v: inout Voice, _ index: Int, _ ks: UnsafeMutablePointer<Float>) -> Float {
         let t = v.t
         let f = v.freq
         var s: Float = 0
+        var sd: Float = 0
         switch v.kind {
-        case 0: // bell
+        case 0: // bell: FM bell with a detuned twin (slow, warm beating) and a soft hum tone
             v.ph1 += f * dt; wrap(&v.ph1)
             v.ph2 += f * 3.5 * dt; wrap(&v.ph2)
             v.ph3 += f * 2.756 * dt; wrap(&v.ph3)
-            let idx = 1.6 * expf(-t * 3.2)
+            v.ph4 += f * 1.0031 * dt; wrap(&v.ph4)
+            v.ph5 += f * 0.5 * dt; wrap(&v.ph5)
+            let idx = 1.6 * v.bright * expf(-t * 3.2)
             let env = attack(t, 0.003) * expf(-t * 1.35)
-            s = (sinf(TAU * v.ph1 + idx * sinf(TAU * v.ph2)) * 0.5 + sinf(TAU * v.ph3) * 0.16 * expf(-t * 2.4)) * env
-        case 1: // marimba
+            let mod2 = sinf(TAU * v.ph2)
+            let body = sinf(TAU * v.ph1 + idx * mod2) * 0.42
+            let twin = sinf(TAU * v.ph4 + idx * 0.6 * mod2) * 0.2
+            let third = sinf(TAU * v.ph3) * 0.14 * expf(-t * 2.4)
+            let hum = sinf(TAU * v.ph5) * 0.07 * expf(-t * 0.9)
+            s = (body + twin * 0.5 + third + hum) * env
+            sd = (twin * 0.5 + third * 0.3) * env
+        case 1: // marimba: warm bar, a whisper of mallet, gentle chorus
             v.ph1 += f * dt; wrap(&v.ph1)
             v.ph2 += f * 3.93 * dt; wrap(&v.ph2)
             v.ph3 += f * 9.2 * dt; wrap(&v.ph3)
+            v.ph4 += f * 1.002 * dt; wrap(&v.ph4)
             let env = attack(t, 0.002)
-            s = (sinf(TAU * v.ph1) * expf(-t * 3.6) + 0.3 * sinf(TAU * v.ph2) * expf(-t * 12) + 0.09 * sinf(TAU * v.ph3) * expf(-t * 34)) * env * 0.62
-        case 2: // harp
+            let fund = sinf(TAU * v.ph1) * expf(-t * 3.6)
+            let twin = sinf(TAU * v.ph4) * expf(-t * 4.2) * 0.25
+            let p2 = 0.3 * v.bright * sinf(TAU * v.ph2) * expf(-t * 12)
+            let p3 = 0.07 * v.bright * sinf(TAU * v.ph3) * expf(-t * 34)
+            let mallet = noise(&v.rng) * expf(-t * 600) * 0.06 * v.bright
+            s = (fund + twin * 0.5 + p2 + p3 + mallet) * env * 0.6
+            sd = twin * 0.5 * env * 0.6
+        case 2: // harp (Karplus-Strong) with a little stereo from the other half of the string
             let base = index * SynthCore.ksLen
             let nN = Int(v.ksN)
             let pos = Int(v.ksPos)
             let nxt = pos + 1 >= nN ? 0 : pos + 1
             let a = ks[base + pos]
             let b = ks[base + nxt]
+            let c = ks[base + (pos + nN / 2) % nN]
             ks[base + pos] = (a + b) * 0.5 * 0.9968
             v.ksPos = Int32(nxt)
             v.ph1 += f * dt; wrap(&v.ph1)
             let fade = min(1, (v.dur - t) * 3)
-            s = (a * 0.75 + sinf(TAU * v.ph1) * 0.14 * expf(-t * 2)) * fade
-        case 3: // pad
+            s = (a * 0.72 + sinf(TAU * v.ph1) * 0.14 * expf(-t * 2)) * fade
+            sd = c * 0.16 * fade
+        case 3: // pad: three-voice chorus, slow breathing, wide
             v.ph1 += f * dt; wrap(&v.ph1)
             v.ph2 += f * 1.0045 * dt; wrap(&v.ph2)
             v.ph3 += f * 2.002 * dt; wrap(&v.ph3)
-            let a = min(t / 0.4, 1)
-            let env = a * expf(-max(t - 0.4, 0) * 0.85)
-            s = (sinf(TAU * v.ph1) * 0.5 + sinf(TAU * v.ph2) * 0.35 + sinf(TAU * v.ph3) * 0.1) * env * 0.55
+            v.ph4 += f * 0.9962 * dt; wrap(&v.ph4)
+            v.ph5 += 0.35 * dt; wrap(&v.ph5)
+            let a0 = min(t / 0.45, 1)
+            let a = a0 * a0 * (3 - 2 * a0)
+            let env = a * expf(-max(t - 0.45, 0) * 0.85)
+            let breathe = 1 + 0.06 * sinf(TAU * v.ph5)
+            let x1 = sinf(TAU * v.ph1) * 0.42
+            let x2 = sinf(TAU * v.ph2) * 0.3
+            let x4 = sinf(TAU * v.ph4) * 0.3
+            let oct = sinf(TAU * v.ph3) * 0.08 * v.bright
+            s = (x1 + (x2 + x4) * 0.5 + oct) * env * 0.6 * breathe
+            sd = (x2 - x4) * 0.5 * env * 0.6
         case 4: // sparkle
             v.ph1 += f * dt; wrap(&v.ph1)
             v.ph2 += f * 2 * dt; wrap(&v.ph2)
             v.ph3 += f * 4.2 * dt; wrap(&v.ph3)
+            v.ph4 += f * 1.004 * dt; wrap(&v.ph4)
             let env = attack(t, 0.002) * expf(-t * 4.5)
-            s = (sinf(TAU * v.ph1 + 0.9 * expf(-t * 8) * sinf(TAU * v.ph2)) * 0.45 + sinf(TAU * v.ph3) * 0.1 * expf(-t * 11)) * env
-        case 5: // pop
-            let fc = f * (1 + 2.3 * min(t / 0.06, 1))
+            let m = sinf(TAU * v.ph1 + 0.9 * v.bright * expf(-t * 8) * sinf(TAU * v.ph2)) * 0.4
+            let tw = sinf(TAU * v.ph4) * 0.12 * expf(-t * 3)
+            s = (m + tw * 0.5 + sinf(TAU * v.ph3) * 0.08 * expf(-t * 11)) * env
+            sd = tw * 0.5 * env
+        case 5: // pop: rising bloop with a soft snap
+            let fc = f * (1 + 2.3 * v.bright * min(t / 0.06, 1))
             v.ph1 += fc * dt; wrap(&v.ph1)
-            let env = attack(t, 0.001) * expf(-t * 26)
-            s = sinf(TAU * v.ph1) * env * 0.75 + noise(&v.rng) * expf(-t * 380) * 0.22
-        case 6: // drop
+            v.ph2 += fc * 1.5 * dt; wrap(&v.ph2)
+            let env = attack(t, 0.001) * expf(-t * 24)
+            let upper = sinf(TAU * v.ph2) * 0.12 * expf(-t * 40)
+            s = (sinf(TAU * v.ph1) * 0.7 + upper) * env + noise(&v.rng) * expf(-t * 420) * 0.16
+            sd = upper * 0.6 * env
+        case 6: // drop: water "bloop" with a tiny ringing partial
             let fc = f * (0.55 + 0.95 * (1 - expf(-t * 24)))
             v.ph1 += fc * dt; wrap(&v.ph1)
-            let env = attack(t, 0.002) * expf(-t * 11)
-            s = sinf(TAU * v.ph1) * env * 0.7
-        case 7: // grain
-            svf(&v, noise(&v.rng), f, 0.3)
-            s = v.bp * attack(t, 0.002) * expf(-t * 42) * 1.3
-        case 8: // squish
-            v.ph2 += 9 * dt; wrap(&v.ph2)
+            v.ph2 += fc * 2.6 * dt; wrap(&v.ph2)
+            let env = attack(t, 0.002) * expf(-t * 10)
+            let ring = sinf(TAU * v.ph2) * 0.12 * expf(-t * 30)
+            s = (sinf(TAU * v.ph1) * 0.66 + ring) * env
+            sd = ring * 0.8 * env
+        case 7: // grain: two decorrelated noise bands
+            svf(&v, noise(&v.rng), f * v.bright, 0.3)
+            svfB(&v, noise(&v.rng), f * 1.37, 0.4)
+            let env = attack(t, 0.002) * expf(-t * (5 / max(v.dur, 0.02)))
+            s = (v.bp + v.bpB * 0.45) * env
+            sd = (v.bp - v.bpB) * 0.3 * env
+        case 8: // squish: wobbling squelch with a wet low blob
+            v.ph2 += 9 * v.bright * dt; wrap(&v.ph2)
             let x = min(t / v.dur, 1)
             let wob = 1 + 0.18 * sinf(TAU * v.ph2)
             let fc = f * (1.25 - 0.55 * x) * wob
             v.ph1 += fc * dt; wrap(&v.ph1)
+            v.ph3 += fc * 0.5 * dt; wrap(&v.ph3)
             svf(&v, noise(&v.rng), fc * 3, 0.9)
             let env = sinf(.pi * x)
-            s = (sinf(TAU * v.ph1) * 0.6 + v.lp * 0.35) * env
-        case 9: // click
+            let wet = sinf(TAU * v.ph3) * 0.22 * (1 - x)
+            s = (sinf(TAU * v.ph1) * 0.5 + v.lp * 0.35 + wet) * env
+            sd = v.lp * 0.12 * env
+        case 9: // click: dome click with a soft body underneath
             v.ph1 += f * dt; wrap(&v.ph1)
-            s = (sinf(TAU * v.ph1) * expf(-t * 42) * 0.6 + noise(&v.rng) * expf(-t * 260) * 0.3) * attack(t, 0.0008)
-        case 10: // twang
+            v.ph2 += f * 0.5 * dt; wrap(&v.ph2)
+            let body = sinf(TAU * v.ph2) * expf(-t * 30) * 0.25
+            s = (sinf(TAU * v.ph1) * expf(-t * 42) * 0.55 + body + noise(&v.rng) * expf(-t * 300) * 0.2 * v.bright) * attack(t, 0.0008)
+        case 10: // twang: elastic band, bend grows with stretch (param)
             v.ph2 += 6 * dt; wrap(&v.ph2)
-            let fc = f * (1 + 0.07 * expf(-t * 6)) * (1 + 0.01 * sinf(TAU * v.ph2))
+            let bend = 0.07 + 0.08 * min(max(v.param, 0), 1)
+            let fc = f * (1 + bend * expf(-t * 6)) * (1 + 0.01 * sinf(TAU * v.ph2))
             v.ph1 += fc * dt; wrap(&v.ph1)
             v.ph3 += fc * 2 * dt; wrap(&v.ph3)
+            v.ph4 += fc * 3.01 * dt; wrap(&v.ph4)
+            v.ph5 += fc * 1.003 * dt; wrap(&v.ph5)
             let env = attack(t, 0.003) * expf(-t * 2.4)
-            s = (sinf(TAU * v.ph1) * 0.55 + sinf(TAU * v.ph3) * 0.2 * expf(-t * 4)) * env
+            let p2 = sinf(TAU * v.ph3) * 0.2 * expf(-t * 4)
+            let p3 = sinf(TAU * v.ph4) * 0.08 * v.bright * expf(-t * 7)
+            let tw = sinf(TAU * v.ph5) * 0.15
+            s = (sinf(TAU * v.ph1) * 0.45 + tw * 0.5 + p2 + p3) * env
+            sd = (tw * 0.5 + p3 * 0.5) * env
         case 11: // tick
             v.ph1 += f * dt; wrap(&v.ph1)
-            s = (sinf(TAU * v.ph1) * 0.45 + noise(&v.rng) * 0.25) * expf(-t * 110)
-        case 12: // whoosh
+            v.ph2 += f * 0.5 * dt; wrap(&v.ph2)
+            s = (sinf(TAU * v.ph1) * 0.4 + sinf(TAU * v.ph2) * 0.2 + noise(&v.rng) * 0.18 * v.bright) * expf(-t * 110)
+        case 12: // whoosh: two filtered noise bands, one per side, for width
             let x = min(t / v.dur, 1)
             let sx = sinf(.pi * x)
-            svf(&v, noise(&v.rng), 280 + 2400 * sx * (f / 440), 0.55)
-            s = v.bp * sx * sx * 1.1
-        case 13: // thump
+            let fc = 280 + 2400 * sx * (f / 440)
+            svf(&v, noise(&v.rng), fc, 0.55)
+            svfB(&v, noise(&v.rng), fc * 1.12, 0.6)
+            s = (v.bp + v.bpB) * 0.5 * sx * sx * 1.1
+            sd = (v.bp - v.bpB) * 0.45 * sx * sx
+        case 13: // thump: soft ball bounce, with an octave so small speakers can hear it
             let fc = f * (1 + 1.4 * expf(-t * 28))
             v.ph1 += fc * dt; wrap(&v.ph1)
-            s = sinf(TAU * v.ph1) * attack(t, 0.001) * expf(-t * 16) * 0.9 + noise(&v.rng) * expf(-t * 300) * 0.12
-        default: // glass
+            v.ph2 += fc * 2 * dt; wrap(&v.ph2)
+            let env = attack(t, 0.001) * expf(-t * 15)
+            s = (sinf(TAU * v.ph1) * 0.85 + sinf(TAU * v.ph2) * 0.18 * expf(-t * 30)) * env + noise(&v.rng) * expf(-t * 300) * 0.08
+        case 14: // glass
             v.ph1 += f * dt; wrap(&v.ph1)
             v.ph2 += f * 2.4 * dt; wrap(&v.ph2)
             v.ph3 += f * 5.4 * dt; wrap(&v.ph3)
+            v.ph4 += f * 1.0035 * dt; wrap(&v.ph4)
             let env = attack(t, 0.002) * expf(-t * 2.6)
-            s = (sinf(TAU * v.ph1) * 0.45 + sinf(TAU * v.ph2) * 0.18 * expf(-t * 4) + sinf(TAU * v.ph3) * 0.06 * expf(-t * 9)) * env
+            let tw = sinf(TAU * v.ph4) * 0.18
+            s = (sinf(TAU * v.ph1) * 0.38 + tw * 0.5 + sinf(TAU * v.ph2) * 0.16 * expf(-t * 4) + sinf(TAU * v.ph3) * 0.05 * v.bright * expf(-t * 9)) * env
+            sd = tw * 0.5 * env
+        case 15: // kalimba: round tine, quick bright overtone, soft thumb touch
+            v.ph1 += f * dt; wrap(&v.ph1)
+            v.ph2 += f * 5.92 * dt; wrap(&v.ph2)
+            v.ph3 += f * 1.0018 * dt; wrap(&v.ph3)
+            let env = attack(t, 0.0015)
+            let fund = sinf(TAU * v.ph1) * expf(-t * 2.4) * 0.5
+            let tw = sinf(TAU * v.ph3) * expf(-t * 2.8) * 0.16
+            let ot = sinf(TAU * v.ph2) * expf(-t * 16) * 0.12 * v.bright
+            let thumb = noise(&v.rng) * expf(-t * 900) * 0.05
+            s = (fund + tw * 0.5 + ot + thumb) * env
+            sd = (tw * 0.5 + ot * 0.3) * env
+        case 16: // plink: a tiny water bubble that glides up and settles on its note
+            let fc = f * (1 - 0.3 * expf(-t * 45))
+            v.ph1 += fc * dt; wrap(&v.ph1)
+            v.ph2 += fc * 2.02 * dt; wrap(&v.ph2)
+            let env = attack(t, 0.0015) * expf(-t * 16)
+            let up = sinf(TAU * v.ph2) * 0.14 * expf(-t * 35)
+            s = (sinf(TAU * v.ph1) * 0.6 + up) * env
+            sd = up * 0.7 * env
+        case 17: // shimmer: soft glassy cluster that swells in and trembles gently
+            v.ph1 += f * dt; wrap(&v.ph1)
+            v.ph2 += f * 2.003 * dt; wrap(&v.ph2)
+            v.ph3 += f * 3.0 * dt; wrap(&v.ph3)
+            v.ph4 += f * 4.007 * dt; wrap(&v.ph4)
+            v.ph5 += 5.5 * dt; wrap(&v.ph5)
+            let a = min(t / 0.06, 1)
+            let env = a * expf(-t * 1.25)
+            let trem = 0.85 + 0.15 * sinf(TAU * v.ph5)
+            let p1 = sinf(TAU * v.ph1) * 0.3
+            let p2 = sinf(TAU * v.ph2) * 0.18 * expf(-t * 0.6)
+            let p3 = sinf(TAU * v.ph3) * 0.1 * v.bright * expf(-t * 1.6)
+            let p4 = sinf(TAU * v.ph4) * 0.07 * v.bright * expf(-t * 2.4)
+            s = (p1 + p2 + p3 + p4) * env * trem
+            sd = (p2 - p4 + p3 * 0.5) * 0.6 * env * trem
+        case 18: // tok: soft wooden knock
+            let fc = f * (1 + 0.25 * expf(-t * 60))
+            v.ph1 += fc * dt; wrap(&v.ph1)
+            v.ph2 += fc * 2.76 * dt; wrap(&v.ph2)
+            let env = attack(t, 0.0008)
+            let body = sinf(TAU * v.ph1) * expf(-t * 28) * 0.55
+            let wood = sinf(TAU * v.ph2) * expf(-t * 55) * 0.22 * v.bright
+            let knock = noise(&v.rng) * expf(-t * 500) * 0.08
+            s = (body + wood + knock) * env
+            sd = wood * 0.3 * env
+        case 19: // boom: rounded low bloom with a breath of air
+            let fc = f * (1 + 0.5 * expf(-t * 9))
+            v.ph1 += fc * dt; wrap(&v.ph1)
+            v.ph2 += fc * 2 * dt; wrap(&v.ph2)
+            v.ph3 += fc * 3 * dt; wrap(&v.ph3)
+            let a = min(t / 0.012, 1)
+            let env = a * expf(-t * 2.2)
+            svf(&v, noise(&v.rng), 400, 0.8)
+            let air = v.lp * 0.25 * expf(-t * 5) * a
+            s = (sinf(TAU * v.ph1) * 0.55 + sinf(TAU * v.ph2) * 0.22 * expf(-t * 3) + sinf(TAU * v.ph3) * 0.08 * expf(-t * 5)) * env + air
+        case 20: // fizz: a cloud of tiny rising bubble blips
+            let x = min(t / v.dur, 1)
+            let envAll = sinf(.pi * x)
+            v.aux -= dt
+            if v.aux <= 0 {
+                v.aux = 0.006 + unit(&v.rng) * 0.035
+                v.lp = 0.4 + unit(&v.rng) * 0.6
+                v.bp = f * (0.6 + unit(&v.rng) * 1.4)
+                v.aux2 = noise(&v.rng)
+            }
+            v.lp *= v.k1
+            v.bp *= 1.00006
+            v.ph1 += v.bp * dt; wrap(&v.ph1)
+            let blip = sinf(TAU * v.ph1) * v.lp * 0.35
+            s = blip * envAll
+            sd = blip * v.aux2 * 0.6 * envAll
+        default:
+            s = 0
         }
+        // Gentle output smoothing takes the edge off bright partials and noise.
+        v.toneLp += (s - v.toneLp) * v.toneK
+        // Short tail fade so no voice ever ends with a click.
+        let tail = min(1, max(0, (v.dur - t) * 25))
         v.t += dt
         if v.t >= v.dur { v.active = false }
-        return s * v.gain
+        let g = v.gain * tail
+        v.side = sd * g
+        return v.toneLp * g
     }
 
     // MARK: Ambience generators
@@ -614,6 +871,42 @@ final class SynthCore {
             let trem = 0.8 + 0.2 * sinf(TAU * bedTrem)
             outL += l * trem * bed
             outR += r * trem * bed
+        }
+
+        // Pond: slow, soft lapping water, each side swelling on its own
+        let pond = ambCur[7]
+        if pond > 0 {
+            pondSwell += 0.11 * dt; wrap(&pondSwell)
+            pondSwell2 += 0.075 * dt; wrap(&pondSwell2)
+            pondLp += (noise(&rng) - pondLp) * 0.06
+            pondLp2 += (pondLp - pondLp2) * 0.15
+            pondLpR += (noise(&rng) - pondLpR) * 0.06
+            pondLpR2 += (pondLpR - pondLpR2) * 0.15
+            let s1 = 0.5 + 0.5 * sinf(TAU * pondSwell)
+            let s2 = 0.5 + 0.5 * sinf(TAU * pondSwell2)
+            outL += pondLp2 * 0.8 * (0.25 + 0.75 * s1 * s1) * pond
+            outR += pondLpR2 * 0.8 * (0.25 + 0.75 * s2 * s2) * pond
+        }
+
+        // Night: a hushed open fifth (C and G) that breathes, plus a little air
+        let night = ambCur[8]
+        if night > 0 {
+            nightLfo += 0.05 * dt; wrap(&nightLfo)
+            nightPh1 += 130.81 * dt; wrap(&nightPh1)
+            nightPh2 += 131.2 * dt; wrap(&nightPh2)
+            nightPh3 += 196.0 * dt; wrap(&nightPh3)
+            nightPh4 += 196.5 * dt; wrap(&nightPh4)
+            let breathe = 0.7 + 0.3 * sinf(TAU * nightLfo)
+            let a = sinf(TAU * nightPh1) * 0.022 + sinf(TAU * 2 * nightPh1) * 0.008 + sinf(TAU * nightPh3) * 0.014
+            let b = sinf(TAU * nightPh2) * 0.022 + sinf(TAU * 2 * nightPh2) * 0.008 + sinf(TAU * nightPh4) * 0.014
+            let f1 = nightAirF1
+            var hp = noise(&rng) - nightAirLp - 1.2 * nightAirBp
+            nightAirBp += f1 * hp; nightAirLp += f1 * nightAirBp
+            hp = noise(&rng) - nightAirLpR - 1.2 * nightAirBpR
+            nightAirBpR += f1 * hp; nightAirLpR += f1 * nightAirBpR
+            let air = 0.03 * (0.4 + 0.6 * breathe)
+            outL += (a * breathe + nightAirBp * air) * night
+            outR += (b * breathe + nightAirBpR * air) * night
         }
     }
 }

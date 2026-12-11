@@ -18,10 +18,14 @@ struct LightTrailsView: View {
         .overlay(MultiTouchLayer { e in
             if !ctx.paused { sim.touch(e, ctx: ctx) }
         })
-        .onAppear { registerTools() }
+        .onAppear {
+            registerTools()
+            SoundEngine.shared.setActivityAmbience([.night: 0.6])
+        }
         .onChange(of: ctx.choice) { _, _ in
             sim.brushChanged()
             registerTools()
+            SoundEngine.shared.play(.shimmer, freq: Music.freq(84), gain: 0.1)
         }
         .onDisappear { sim.endAllTouches() }
     }
@@ -53,6 +57,10 @@ struct LightTrailsView: View {
             isEnabled: { sim.hasKept },
             group: group,
             action: {
+                if sim.hasKept {
+                    SoundEngine.shared.play(.whoosh, freq: 700, gain: 0.08, param: 0.4)
+                    SoundEngine.shared.play(.glass, freq: Music.freq(76), gain: 0.12)
+                }
                 sim.undo()
                 ctx.bumpTools()
             })
@@ -61,6 +69,8 @@ struct LightTrailsView: View {
             id: "clear", title: "Clear", symbol: "trash",
             group: group,
             action: {
+                SoundEngine.shared.play(.whoosh, freq: 900, gain: 0.12, param: 0.9)
+                SoundEngine.shared.playLater(0.15, .shimmer, freq: Music.freq(79), gain: 0.1)
                 sim.clearAll()
                 ctx.bumpTools()
             })
@@ -92,6 +102,7 @@ struct LightTrailsView: View {
         renderer.scale = 2
         if let image = renderer.uiImage {
             UIImageWriteToSavedPhotosAlbum(image, nil, nil, nil)
+            SoundEngine.shared.celebrate(base: 72)
             ctx.showToast("Saved to Photos ✨")
         } else {
             ctx.showToast("The picture could not be saved")
@@ -190,6 +201,10 @@ private final class LTSim {
     var bgStars: [LTBgStar] = []
     var motes: [LTMote] = []
     let throttle = Throttle()
+    // Finger speed tracking for sound (points per second, smoothed).
+    var lastPos: [Int: CGPoint] = [:]
+    var lastTime: [Int: TimeInterval] = [:]
+    var speed: [Int: CGFloat] = [:]
 
     var hasKept: Bool { !kept.isEmpty }
 
@@ -346,12 +361,17 @@ private final class LTSim {
         switch e.phase {
         case .began:
             if active.count >= LTConst.maxFingers { return }
+            lastPos[e.id] = e.point
+            lastTime[e.id] = e.time
+            speed[e.id] = 0
             begin(id: e.id, at: e.point, ctx: ctx)
         case .moved:
             guard let s = active[e.id] else { return }
+            trackSpeed(id: e.id, p: e.point, time: e.time)
             extend(s, id: e.id, screen: e.point, ctx: ctx)
         case .ended:
             if let s = active[e.id] {
+                playRelease(brush: s.brush, id: e.id, at: e.point)
                 s.active = false
                 if s.kept && s.pts.isEmpty {
                     kept.removeAll { $0 === s }
@@ -359,6 +379,25 @@ private final class LTSim {
             }
             active[e.id] = nil
             heads[e.id] = nil
+            lastPos[e.id] = nil
+            lastTime[e.id] = nil
+            speed[e.id] = nil
+        }
+    }
+
+    private func trackSpeed(id: Int, p: CGPoint, time: TimeInterval) {
+        guard let lp = lastPos[id], let lt = lastTime[id] else {
+            lastPos[id] = p
+            lastTime[id] = time
+            return
+        }
+        let dtT: TimeInterval = time - lt
+        if dtT > 0.0005 {
+            let inst: CGFloat = min(lp.distance(to: p) / CGFloat(dtT), 4000)
+            let old: CGFloat = speed[id] ?? 0
+            speed[id] = old * 0.75 + inst * 0.25
+            lastPos[id] = p
+            lastTime[id] = time
         }
     }
 
@@ -413,7 +452,9 @@ private final class LTSim {
             if Int.random(in: 0..<3) == 0 {
                 burst(at: screen, hue: s.pts.last?.hue ?? hueNow, count: 1)
             }
-            playSound(brush: s.brush, id: id, at: screen, force: false)
+            // The stars brush rings a bell exactly when a star is placed.
+            let marked: Bool = s.brush == "stars" && (s.pts.last?.mark ?? false)
+            playSound(brush: s.brush, id: id, at: screen, force: marked)
         }
     }
 
@@ -486,28 +527,64 @@ private final class LTSim {
     }
 
     private func playSound(brush: String, id: Int, at p: CGPoint, force: Bool) {
-        let gap: TimeInterval = (brush == "ribbon") ? 0.35 : 0.09
-        let allowed = throttle.allow("lt\(id)", gap: gap)
-        if !allowed && !force { return }
         let h: CGFloat = max(size.height, 1)
         let w: CGFloat = max(size.width, 1)
         let height: CGFloat = 1 - clamp(p.y / h, 0, 1)
         let pan: CGFloat = clamp(p.x / w, 0, 1) * 2 - 1
+        let sp: CGFloat = speed[id] ?? 0
+        let fast: CGFloat = clamp(sp / 1600, 0, 1)
         let engine = SoundEngine.shared
+
+        // A soft shimmer follows the finger: louder and brighter the faster it moves, never more than ~3 a second.
+        if !force && fast > 0.08 && throttle.allow("lt.shimmer\(id)", gap: 0.32) {
+            let midi = Music.pentatonicNote(height, base: 84, octaves: 1)
+            engine.play(.shimmer, freq: Music.freq(midi), gain: Float(0.03 + 0.08 * fast), pan: pan)
+        }
+
+        // Notes come a little quicker when the finger is quick (but never machine-gun).
+        let baseGap: TimeInterval = (brush == "ribbon") ? 0.35 : 0.14
+        let gap: TimeInterval = brush == "stars" ? 0.12 : max(0.07, baseGap - TimeInterval(fast) * 0.07)
+        let key: String = "lt\(id)"
+        if force {
+            _ = throttle.allow(key, gap: 0)
+        } else {
+            if brush == "stars" { return }   // stars only sing when a star lands
+            if !throttle.allow(key, gap: gap) { return }
+        }
+        let lift = Float(0.75 + 0.45 * fast)
         switch brush {
         case "rainbow":
             let midi = Music.pentatonicNote(height, base: 72, octaves: 2)
-            engine.play(.sparkle, freq: Music.freq(midi), gain: 0.32, pan: pan)
+            engine.play(.sparkle, freq: Music.freq(midi), gain: 0.26 * lift, pan: pan)
+            if Int.random(in: 0..<3) == 0 {
+                engine.play(.glass, freq: Music.freq(midi + 12), gain: 0.07 * lift, pan: -pan * 0.5)
+            }
         case "stars":
             let midi = Music.pentatonicNote(height, base: 60, octaves: 2)
-            engine.play(.bell, freq: Music.freq(midi), gain: 0.38, pan: pan)
+            engine.play(.bell, freq: Music.freq(midi), gain: 0.34, pan: pan)
+            engine.play(.sparkle, freq: Music.freq(midi + 24), gain: 0.07, pan: -pan * 0.5)
         case "glitter":
             let midi = Music.pentatonicNote(height, base: 84, octaves: 2)
-            engine.play(.glass, freq: Music.freq(midi), gain: 0.26, pan: pan)
+            engine.play(.glass, freq: Music.freq(midi), gain: 0.2 * lift, pan: pan)
+            engine.play(.fizz, freq: 2600, gain: 0.05 + 0.06 * Float(fast), pan: pan, param: 0.25)
         default:
             let midi = Music.pentatonicNote(height, base: 48, octaves: 2)
-            engine.play(.pad, freq: Music.freq(midi), gain: 0.34, pan: pan)
+            engine.play(.pad, freq: Music.freq(midi), gain: 0.28, pan: pan)
+            // Ribbons swish through the air; the swish brightens with speed.
+            engine.play(.whoosh, freq: Float(300 + 500 * fast), gain: Float(0.04 + 0.08 * fast), pan: pan, param: 0.5)
         }
+    }
+
+    /// Lifting a finger leaves a gentle twinkle that fades into the night.
+    private func playRelease(brush: String, id: Int, at p: CGPoint) {
+        guard throttle.allow("lt.release", gap: 0.1) else { return }
+        let h: CGFloat = max(size.height, 1)
+        let w: CGFloat = max(size.width, 1)
+        let height: CGFloat = 1 - clamp(p.y / h, 0, 1)
+        let pan: CGFloat = clamp(p.x / w, 0, 1) * 2 - 1
+        let midi = Music.pentatonicNote(height, base: brush == "ribbon" ? 72 : 84, octaves: 1)
+        SoundEngine.shared.play(.sparkle, freq: Music.freq(midi), gain: 0.1, pan: pan)
+        SoundEngine.shared.playLater(0.09, .sparkle, freq: Music.freq(Music.pentatonicShift(midi, by: 2)), gain: 0.06, pan: -pan * 0.6)
     }
 
     // MARK: Drawing

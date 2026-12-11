@@ -241,6 +241,7 @@ fileprivate final class SPGSim {
     var t: CGFloat = 0
     var motion: CGFloat = 1
     let throttle = Throttle()
+    let popStreak = SoundStreak(window: 1.3)
 
     var fingers: [Int: SPGFinger] = [:]
     var rings: [SPGRing] = []
@@ -291,6 +292,20 @@ fileprivate final class SPGSim {
         return Music.freq(Music.pentatonicNote(t01, base: base, octaves: octaves))
     }
 
+    /// A background bed that suits each material.
+    private func applyAmbience() {
+        let beds: [AmbienceKind: Float]
+        switch mat {
+        case .sand: beds = [.wind: 0.22, .birds: 0.12]
+        case .water: beds = [.brook: 0.42, .pond: 0.2]
+        case .slime: beds = [.pond: 0.3]
+        case .bubbles: beds = [.pond: 0.22, .birds: 0.14]
+        case .paint: beds = [.birds: 0.25, .wind: 0.1]
+        case .floaters: beds = [.night: 0.45]
+        }
+        SoundEngine.shared.setActivityAmbience(beds)
+    }
+
     // MARK: Lifecycle
 
     func reset() {
@@ -321,6 +336,7 @@ fileprivate final class SPGSim {
             rings.removeAll()
             sparks.removeAll()
             needsLayout = true
+            applyAmbience()
         }
         guard newSize.width > 4, newSize.height > 4 else { return }
         if newSize != size {
@@ -627,16 +643,22 @@ fileprivate final class SPGSim {
         case .sand:
             addRing(p, maxR: 52, life: 0.7, color: Color(hex: 0xFFFFFF).opacity(0.7), width: 3)
             SoundEngine.shared.play(.grain, freq: Float(rnd(2500, 5000)), gain: 0.35, pan: pan(p.x))
+            // A soft, longer "pff" underneath: the hand pressing into the sand.
+            SoundEngine.shared.play(.grain, freq: Float(rnd(1100, 1600)), gain: 0.18, pan: pan(p.x), param: 0.22)
         case .water:
             addRing(p, maxR: 120, life: 1.5, color: Color(hex: 0x9FF2FF), width: 3)
             addRing(p, maxR: 70, life: 1.1, color: Color(hex: 0xC9B6FF), width: 2)
             let tt: CGFloat = 1 - p.y / max(size.height, 1)
             SoundEngine.shared.play(.drop, freq: midiFreq(tt, base: 67), gain: 0.5, pan: pan(p.x))
+            SoundEngine.shared.play(.plink, freq: midiFreq(tt, base: 79, octaves: 1), gain: 0.16, pan: pan(p.x))
+            SoundEngine.shared.play(.fizz, freq: 1500, gain: 0.06, pan: pan(p.x), param: 0.35)
         case .slime:
             slimeGrab(id: id, p: p)
         case .bubbles:
             if !popBubble(at: p) {
                 addRing(p, maxR: 40, life: 0.6, color: Color.white.opacity(0.6), width: 2)
+                let tt: CGFloat = 1 - p.y / max(size.height, 1)
+                SoundEngine.shared.play(.plink, freq: midiFreq(tt, base: 72, octaves: 1), gain: 0.12, pan: pan(p.x))
             }
         case .paint:
             guard var f = fingers[id] else { return }
@@ -646,6 +668,8 @@ fileprivate final class SPGSim {
             addRing(p, maxR: 46, life: 0.6, color: currentPaintColor(f.hue).opacity(0.6), width: 3)
             let tt: CGFloat = p.x / max(size.width, 1)
             SoundEngine.shared.play(.pad, freq: midiFreq(tt, base: 60), gain: 0.22, pan: pan(p.x))
+            // A small wet "dab" of paint on the page.
+            SoundEngine.shared.play(.squish, freq: midiFreq(tt, base: 60, octaves: 1), gain: 0.1, pan: pan(p.x), param: 0.16)
         case .floaters:
             floaterPick(id: id, p: p)
         }
@@ -669,6 +693,15 @@ fileprivate final class SPGSim {
                 let g: Float = Float(min(0.45, 0.14 + CGFloat(touched) * 0.015))
                 SoundEngine.shared.play(.grain, freq: Float(rnd(2500, 5000)), gain: g, pan: pan(to.x))
             }
+            // The rake's soft swish follows finger speed.
+            let sandSpeed: CGFloat = f.vel.length
+            if sandSpeed > 180 && throttle.allow("sand.swish", gap: 0.4) {
+                let fast: CGFloat = clamp(sandSpeed / 1500, 0, 1)
+                SoundEngine.shared.play(.whoosh, freq: Float(160 + 160 * fast), gain: Float(0.04 + 0.07 * fast),
+                                        pan: pan(to.x), param: 0.45)
+                SoundEngine.shared.play(.grain, freq: Float(rnd(1200, 1800)), gain: Float(0.08 + 0.1 * fast),
+                                        pan: pan(to.x), param: 0.3)
+            }
         case .water:
             f.travel += len
             if f.travel > 60 {
@@ -683,6 +716,11 @@ fileprivate final class SPGSim {
             if speed > 120 && throttle.allow("water.drop", gap: 0.35) {
                 let tt: CGFloat = 1 - to.y / max(size.height, 1)
                 SoundEngine.shared.play(.drop, freq: midiFreq(tt, base: 72, octaves: 1), gain: 0.2, pan: pan(to.x))
+            } else if speed > 50 && throttle.allow("water.plink", gap: 0.22) {
+                // Slow swirls get tiny plinks; a little louder as the finger speeds up.
+                let tt: CGFloat = 1 - to.y / max(size.height, 1)
+                let g = Float(0.08 + 0.1 * clamp(speed / 600, 0, 1))
+                SoundEngine.shared.play(.plink, freq: midiFreq(tt, base: 72, octaves: 2), gain: g, pan: pan(to.x))
             }
         case .slime:
             fingers[id] = f
@@ -691,6 +729,8 @@ fileprivate final class SPGSim {
                 if st > 0.22 {
                     let tt: CGFloat = 1 - min(st, 1)
                     SoundEngine.shared.play(.squish, freq: midiFreq(tt, base: 52), gain: 0.2, pan: pan(to.x), param: 0.3)
+                    // Wet little bubbles inside the stretching slime.
+                    SoundEngine.shared.play(.fizz, freq: 700, gain: Float(0.04 + 0.05 * min(st, 1)), pan: pan(to.x), param: 0.4)
                 }
             }
         case .bubbles:
@@ -716,8 +756,21 @@ fileprivate final class SPGSim {
                 let tt: CGFloat = 1 - to.y / max(size.height, 1)
                 SoundEngine.shared.play(.sparkle, freq: midiFreq(tt, base: 72), gain: 0.12, pan: pan(to.x))
             }
+            let brushSpeed: CGFloat = f.vel.length
+            if brushSpeed > 150 && throttle.allow("paint.brush", gap: 0.45) {
+                // The brush whispers across the page.
+                let fast: CGFloat = clamp(brushSpeed / 1400, 0, 1)
+                SoundEngine.shared.play(.whoosh, freq: Float(260 + 240 * fast), gain: Float(0.03 + 0.05 * fast),
+                                        pan: pan(to.x), param: 0.4)
+            }
         case .floaters:
             fingers[id] = f
+            let carry: CGFloat = f.vel.length
+            if carry > 500 && floaters.contains(where: { $0.heldBy == id }) && throttle.allow("floater.carry", gap: 0.45) {
+                let fast: CGFloat = clamp(carry / 2000, 0, 1)
+                SoundEngine.shared.play(.whoosh, freq: Float(400 + 400 * fast), gain: Float(0.04 + 0.06 * fast),
+                                        pan: pan(to.x), param: 0.35)
+            }
         }
     }
 
@@ -731,8 +784,35 @@ fileprivate final class SPGSim {
                 let g: Float = Float(0.3 + 0.3 * s1)
                 let d: Float = Float(0.3 + 0.4 * s1)
                 SoundEngine.shared.play(.squish, freq: midiFreq(1 - s1, base: 48), gain: g, pan: pan(f.pos.x), param: d)
+                // ...and it settles back with a soft plop.
+                SoundEngine.shared.playLater(Double(d) * 0.7, .drop, freq: midiFreq(0.3, base: 48, octaves: 1),
+                                             gain: Float(0.12 + 0.12 * s1), pan: pan(f.pos.x))
+            }
+        case .sand:
+            if throttle.allow("sand.lift", gap: 0.12) {
+                SoundEngine.shared.play(.grain, freq: Float(rnd(3000, 4500)), gain: 0.12, pan: pan(f.pos.x), param: 0.2)
+            }
+        case .water:
+            if throttle.allow("water.lift", gap: 0.12) {
+                let tt: CGFloat = 1 - f.pos.y / max(size.height, 1)
+                SoundEngine.shared.play(.plink, freq: midiFreq(tt, base: 84, octaves: 1), gain: 0.1, pan: pan(f.pos.x))
+            }
+        case .paint:
+            if throttle.allow("paint.lift", gap: 0.12) {
+                let tt: CGFloat = 1 - f.pos.y / max(size.height, 1)
+                SoundEngine.shared.play(.kalimba, freq: midiFreq(tt, base: 72), gain: 0.12, pan: pan(f.pos.x))
             }
         case .floaters:
+            let throwSpeed: CGFloat = f.vel.length
+            if floaters.contains(where: { $0.heldBy == id }) {
+                if throwSpeed > 600 {
+                    let fast: CGFloat = clamp(throwSpeed / 1600, 0, 1)
+                    SoundEngine.shared.play(.whoosh, freq: Float(500 + 500 * fast), gain: Float(0.06 + 0.08 * fast),
+                                            pan: pan(f.pos.x), param: 0.5)
+                } else {
+                    SoundEngine.shared.play(.tok, freq: midiFreq(0.5, base: 60, octaves: 1), gain: 0.12, pan: pan(f.pos.x))
+                }
+            }
             for i in floaters.indices where floaters[i].heldBy == id {
                 var v = f.vel
                 let l = v.length
@@ -769,6 +849,8 @@ fileprivate final class SPGSim {
             }
             if grooves.count > 600 { grooves.removeFirst(grooves.count - 600) }
             SoundEngine.shared.play(.grain, freq: 3600, gain: 0.4, pan: 0)
+            SoundEngine.shared.play(.whoosh, freq: 220, gain: 0.12, pan: -0.6, param: 1.1)
+            SoundEngine.shared.playLater(0.5, .grain, freq: 1500, gain: 0.2, pan: 0.6, param: 0.4)
         case .water:
             let c = CGPoint(x: w / 2, y: h / 2)
             let R: CGFloat = min(w, h) * 0.42
@@ -784,6 +866,13 @@ fileprivate final class SPGSim {
             addRing(c, maxR: R, life: 1.8, color: Color(hex: 0x9FF2FF), width: 3)
             SoundEngine.shared.play(.whoosh, freq: 320, gain: 0.2, pan: 0, param: 1.0)
             SoundEngine.shared.play(.drop, freq: midiFreq(0.5, base: 67), gain: 0.4, pan: 0)
+            // A swirl of plinks spins around the stir.
+            for k in 0..<5 {
+                let a: CGFloat = CGFloat(k) * 1.3
+                SoundEngine.shared.playLater(0.12 + Double(k) * 0.11, .plink,
+                                             freq: Music.freq(Music.pentatonicStep(k + 3, base: 72)),
+                                             gain: 0.12, pan: sin(a) * 0.8)
+            }
         case .slime:
             let n = slimePts.count
             for i in 0..<n {
@@ -793,6 +882,8 @@ fileprivate final class SPGSim {
                 slimeVel[i] = slimeVel[i] + dir * k
             }
             SoundEngine.shared.play(.squish, freq: midiFreq(0.4, base: 52), gain: 0.45, pan: 0, param: 0.45)
+            SoundEngine.shared.play(.fizz, freq: 800, gain: 0.08, pan: 0, param: 0.5)
+            SoundEngine.shared.playLater(0.35, .drop, freq: midiFreq(0.3, base: 48, octaves: 1), gain: 0.2, pan: 0)
         case .bubbles:
             var best = -1
             var bestY: CGFloat = .greatestFiniteMagnitude
@@ -820,6 +911,8 @@ fileprivate final class SPGSim {
             }
             SoundEngine.shared.play(.pad, freq: midiFreq(0.5, base: 60), gain: 0.22, pan: 0)
             SoundEngine.shared.play(.sparkle, freq: midiFreq(0.6, base: 72), gain: 0.15, pan: 0)
+            SoundEngine.shared.play(.whoosh, freq: 420, gain: 0.08, pan: 0, param: 1.2)
+            SoundEngine.shared.playLater(0.6, .shimmer, freq: Music.freq(84), gain: 0.1, pan: 0)
         case .floaters:
             for i in floaters.indices where floaters[i].heldBy == nil {
                 let a = rnd(0, CGFloat.pi * 2)
@@ -828,6 +921,8 @@ fileprivate final class SPGSim {
                 floaters[i].spin = rnd(-2.5, 2.5)
             }
             SoundEngine.shared.play(.whoosh, freq: 360, gain: 0.2, pan: 0, param: 0.7)
+            SoundEngine.shared.playLater(0.1, .sparkle, freq: Music.freq(84), gain: 0.08, pan: -0.5)
+            SoundEngine.shared.playLater(0.2, .sparkle, freq: Music.freq(88), gain: 0.07, pan: 0.5)
         }
     }
 
@@ -976,6 +1071,9 @@ fileprivate final class SPGSim {
             spawnBurst(at: p, colors: [Color(hex: 0xE6FF9A), Color(hex: 0x7CF5C8), Color.white], count: 8,
                        speed: 140, gravity: 0, size: 4)
             SoundEngine.shared.play(.squish, freq: midiFreq(rnd(0.3, 0.8), base: 55), gain: 0.45, pan: pan(p.x), param: 0.35)
+            SoundEngine.shared.play(.drop, freq: midiFreq(rnd(0, 0.5), base: 48, octaves: 1), gain: 0.14, pan: pan(p.x))
+        } else if throttle.allow("slime.miss", gap: 0.12) {
+            SoundEngine.shared.play(.plink, freq: midiFreq(rnd(0, 1), base: 60, octaves: 1), gain: 0.1, pan: pan(p.x))
         }
     }
 
@@ -1093,7 +1191,15 @@ fileprivate final class SPGSim {
         addRing(b.pos, maxR: b.r * 1.6, life: 0.6, color: Color.white.opacity(0.85), width: 3)
         capEffects()
         let tt: CGFloat = 1 - (b.r - 34) / 40
-        SoundEngine.shared.play(.pop, freq: midiFreq(tt, base: 67), gain: 0.55, pan: pan(b.pos.x))
+        SoundEngine.shared.play(.pop, freq: midiFreq(tt, base: 67), gain: 0.5, pan: pan(b.pos.x))
+        SoundEngine.shared.play(.fizz, freq: midiFreq(tt, base: 84, octaves: 1), gain: 0.08, pan: pan(b.pos.x), param: 0.3)
+        // Pops in quick succession climb the scale.
+        let streak: Int = popStreak.hit()
+        SoundEngine.shared.comboNote(streak, base: 72, span: 10, kind: .sparkle, gain: 0.12, pan: pan(b.pos.x))
+        if streak > 0 && streak % 6 == 0 {
+            SoundEngine.shared.playLater(0.1, .shimmer, freq: Music.freq(Music.pentatonicStep(min(streak, 10) + 5, base: 72)),
+                                         gain: 0.1, pan: -pan(b.pos.x))
+        }
         bubbles[i] = makeBubble(initial: false)
     }
 
@@ -1125,12 +1231,17 @@ fileprivate final class SPGSim {
                 floaters.append(item)
                 let cols = SPGSim.floaterColors[item.colorIndex]
                 spawnBurst(at: p, colors: cols + [Color.white], count: 10, speed: 160, gravity: 0, size: 4)
-                SoundEngine.shared.play(.glass, freq: Music.freq(Music.randomPentatonic(base: 79)), gain: 0.3, pan: pan(p.x))
+                let pickMidi: Int = Music.randomPentatonic(base: 79)
+                SoundEngine.shared.play(.glass, freq: Music.freq(pickMidi), gain: 0.26, pan: pan(p.x))
+                SoundEngine.shared.play(.kalimba, freq: Music.freq(pickMidi - 12), gain: 0.16, pan: pan(p.x))
                 return
             }
             i -= 1
         }
         addRing(p, maxR: 44, life: 0.6, color: Color.white.opacity(0.8), width: 2)
+        if throttle.allow("floater.miss", gap: 0.12) {
+            SoundEngine.shared.play(.sparkle, freq: Music.freq(Music.randomPentatonic(base: 84)), gain: 0.07, pan: pan(p.x))
+        }
     }
 
     private func stepFloaters(_ dt: CGFloat) {
@@ -1170,7 +1281,12 @@ fileprivate final class SPGSim {
                 }
                 if hit > 70 && throttle.allow("floater.thump.\(o.id)", gap: 0.12) {
                     let g: Float = Float(clamp(hit / 1200, 0.15, 0.6))
-                    SoundEngine.shared.play(.thump, freq: midiFreq(rnd(0, 1), base: 43), gain: g, pan: pan(o.pos.x))
+                    // Bigger shapes bounce lower; harder hits add a soft rubbery "tok".
+                    let sizeT: CGFloat = clamp(1 - (o.r - 37) / 53, 0, 1)
+                    SoundEngine.shared.play(.thump, freq: midiFreq(sizeT, base: 43), gain: g, pan: pan(o.pos.x))
+                    if hit > 500 {
+                        SoundEngine.shared.play(.tok, freq: midiFreq(sizeT, base: 60, octaves: 1), gain: g * 0.3, pan: pan(o.pos.x))
+                    }
                     addRing(o.pos, maxR: o.r * 1.5, life: 0.5, color: Color.white.opacity(0.7), width: 2)
                     o.spin += clamp(hit * 0.002, 0, 1.5) * (Bool.random() ? 1 : -1)
                 }

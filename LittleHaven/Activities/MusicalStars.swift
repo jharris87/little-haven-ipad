@@ -17,7 +17,10 @@ struct MusicalStarsView: View {
         .overlay(MultiTouchLayer { e in
             if !ctx.paused { sim.touch(e, ctx: ctx) }
         })
-        .onAppear { registerTools() }
+        .onAppear {
+            registerTools()
+            SoundEngine.shared.setActivityAmbience([.night: 0.5, .crickets: 0.16])
+        }
         .onChange(of: ctx.choice) { _, _ in
             sim.reset()
             registerTools()
@@ -128,6 +131,7 @@ private final class MSSim {
     var shooting: MSShooting? = nil
     var nextShoot: TimeInterval = 8
     var tuneToken: Int = 0
+    let throttle = Throttle()
 
     init() {
         for i in 0..<MSConst.midis.count {
@@ -251,6 +255,15 @@ private final class MSSim {
             let ang: CGFloat = rand(0.35, 0.65)
             let dir = CGPoint(x: cos(ang), y: sin(ang))
             shooting = MSShooting(start: start, dir: dir, born: simTime, life: 1.3, length: size.width * 0.45)
+            // A shooting star sighs across the sky with a soft falling sparkle.
+            let pan: CGFloat = clamp(start.x / size.width, 0, 1) * 2 - 1
+            let engine = SoundEngine.shared
+            engine.play(.whoosh, freq: 1100, gain: 0.05, pan: pan, param: 1.2)
+            let fall: [Int] = [96, 93, 91, 88]
+            for (k, m) in fall.enumerated() {
+                engine.playLater(0.1 + Double(k) * 0.12, .sparkle, freq: Music.freq(m), gain: 0.05,
+                                 pan: clamp(pan + CGFloat(k) * 0.2, -1, 1))
+            }
             nextShoot = simTime + TimeInterval(rand(7, 15))
         }
     }
@@ -277,7 +290,15 @@ private final class MSSim {
             if fingers.count >= MSConst.maxFingers { return }
             let i = starIndex(at: e.point)
             fingers[e.id] = i
-            if i >= 0 { hit(i, ctx: ctx, gain: 0.8) }
+            if i >= 0 {
+                hit(i, ctx: ctx, gain: 0.8)
+            } else if throttle.allow("ms.sky", gap: 0.15) {
+                // Touching the empty sky makes a faint, faraway twinkle.
+                let h: CGFloat = max(size.height, 1)
+                let midi = Music.pentatonicNote(1 - clamp(e.point.y / h, 0, 1), base: 84, octaves: 1)
+                let pan: CGFloat = clamp(e.point.x / size.width, 0, 1) * 2 - 1
+                SoundEngine.shared.play(.sparkle, freq: Music.freq(midi), gain: 0.08, pan: pan)
+            }
         case .moved:
             guard let old = fingers[e.id] else { return }
             let i = starIndex(at: e.point)
@@ -286,6 +307,11 @@ private final class MSSim {
                 if i >= 0 { hit(i, ctx: ctx, gain: 0.75) }
             }
         case .ended:
+            if let i = fingers[e.id], i >= 0, i < stars.count, throttle.allow("ms.release", gap: 0.12) {
+                // Letting go of a star leaves a soft echo an octave up.
+                let pan: CGFloat = clamp(stars[i].center.x / size.width, 0, 1) * 2 - 1
+                SoundEngine.shared.play(.shimmer, freq: Music.freq(MSConst.midis[i] + 12), gain: 0.06, pan: -pan * 0.5)
+            }
             fingers[e.id] = nil
         }
     }
@@ -298,7 +324,21 @@ private final class MSSim {
         guard i >= 0, i < stars.count, size.width > 1 else { return }
         let c = stars[i].center
         let pan: CGFloat = clamp(c.x / size.width, 0, 1) * 2 - 1
-        SoundEngine.shared.note(instrument(ctx), midi: MSConst.midis[i], gain: gain, pan: pan)
+        let inst = instrument(ctx)
+        let midi = MSConst.midis[i]
+        let engine = SoundEngine.shared
+        engine.note(inst, midi: midi, gain: gain, pan: pan)
+        // A quiet second layer per instrument gives each star more body; throttled so glissandos stay clear.
+        if throttle.allow("ms.layer", gap: 0.18) {
+            switch inst {
+            case .chimes:
+                engine.play(.shimmer, freq: Music.freq(midi + 12), gain: gain * 0.1, pan: -pan * 0.5)
+            case .wooden:
+                engine.play(.kalimba, freq: Music.freq(midi + 12), gain: gain * 0.16, pan: -pan * 0.5)
+            case .harp:
+                engine.play(.pad, freq: Music.freq(midi - 12), gain: gain * 0.1, pan: pan * 0.5)
+            }
+        }
         Haptics.tap()
 
         if !reduceMotion { stars[i].swell = 1 }
@@ -331,6 +371,9 @@ private final class MSSim {
         light(0, ctx: ctx, gain: 0.6, hold: 0.9)
         light(2, ctx: ctx, gain: 0.6, hold: 0.9)
         light(3, ctx: ctx, gain: 0.6, hold: 0.9)
+        // A warm low root and an airy top make the chord bloom.
+        SoundEngine.shared.play(.pad, freq: Music.freq(48), gain: 0.2)
+        SoundEngine.shared.playLater(0.12, .shimmer, freq: Music.freq(84), gain: 0.08)
     }
 
     func playRandomStar(ctx: PlayContext) {
@@ -353,10 +396,15 @@ private final class MSSim {
         for k in 0..<notes.count {
             let delay: Double = Double(k) * 0.42
             let note = notes[k]
+            let isLast: Bool = k == notes.count - 1
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self = self else { return }
                 if self.tuneToken != token || ctx.paused { return }
                 self.light(note, ctx: ctx, gain: 0.75, hold: 0.45)
+                if isLast {
+                    // The tune lands home with a small cheerful flourish.
+                    SoundEngine.shared.celebrate(base: 72)
+                }
             }
         }
     }

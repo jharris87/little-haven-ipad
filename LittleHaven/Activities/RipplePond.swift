@@ -20,7 +20,10 @@ struct RipplePondView: View {
         .overlay(MultiTouchLayer { e in
             if !ctx.paused { sim.touch(e, ctx: ctx) }
         })
-        .onAppear { registerTools() }
+        .onAppear {
+            registerTools()
+            SoundEngine.shared.setActivityAmbience([.pond: 0.6, .brook: 0.16])
+        }
         .onChange(of: ctx.choice) { _, _ in
             sim.reset()
             registerTools()
@@ -105,6 +108,8 @@ private struct PondSpark {
 private struct PondTouch {
     var last: CGPoint
     var travel: CGFloat
+    var lastTime: TimeInterval = 0
+    var speed: CGFloat = 0
 }
 
 // MARK: - Simulation
@@ -128,6 +133,7 @@ private final class PondSim {
     private var lastTouchTime: CGFloat = -100
     private var hueCursor: Double = 0.48
     private let throttle = Throttle()
+    private let bloomStreak = SoundStreak(window: 6)
 
     private let maxRipples: Int = 42
     private let maxSparks: Int = 140
@@ -417,6 +423,22 @@ private final class PondSim {
         let midi: Int = Music.pentatonicNote(1 - p.y / h, base: 60, octaves: 2)
         let pan: CGFloat = p.x / w * 2 - 1
         SoundEngine.shared.play(.drop, freq: Music.freq(midi), gain: gain, pan: pan)
+        // A tiny bright plink an octave up makes each drop sparkle on the water.
+        SoundEngine.shared.play(.plink, freq: Music.freq(midi + 12), gain: gain * 0.3, pan: pan * 0.8)
+    }
+
+    /// Soft water sound while a finger glides: brighter and a little louder when the finger moves faster.
+    private func playGlide(at p: CGPoint, speed: CGFloat) {
+        let h: CGFloat = max(size.height, 1)
+        let w: CGFloat = max(size.width, 1)
+        let pan: CGFloat = clamp(p.x / w * 2 - 1, -1, 1)
+        let fast: CGFloat = clamp(speed / 1400, 0, 1)
+        let midi: Int = Music.pentatonicNote(1 - p.y / h, base: 67, octaves: 2)
+        let gain = Float(0.14 + 0.14 * fast)
+        SoundEngine.shared.play(.plink, freq: Music.freq(midi), gain: gain, pan: pan)
+        if fast > 0.45 && throttle.allow("pond.swish", gap: 0.6) {
+            SoundEngine.shared.play(.whoosh, freq: 260, gain: Float(0.05 + 0.07 * fast), pan: pan, param: 0.55)
+        }
     }
 
     func randomRipple() {
@@ -436,6 +458,13 @@ private final class PondSim {
             if d > pads[i].radius * 1.1 { continue }
             pads[i].bobV += 3.5
             pads[i].pushDir = atan2(pads[i].pos.y - p.y, pads[i].pos.x - p.x)
+            if throttle.allow("pond.pad.\(i)", gap: 0.25) {
+                // The lily pad bobs with a soft, low wooden "tok" on the water.
+                let w: CGFloat = max(size.width, 1)
+                let pan: CGFloat = clamp(pads[i].pos.x / w * 2 - 1, -1, 1)
+                let midi: Int = Music.pentatonicNote(rand(0, 1), base: 48, octaves: 1)
+                SoundEngine.shared.play(.tok, freq: Music.freq(midi), gain: 0.2, pan: pan)
+            }
             if pads[i].hasFlower {
                 let wasOpen: Bool = t < pads[i].openUntil
                 pads[i].openUntil = t + 8
@@ -462,16 +491,19 @@ private final class PondSim {
         let pan: CGFloat = center.x / w * 2 - 1
         let chords: [[Int]] = [[72, 76, 79], [67, 72, 76], [69, 72, 76], [74, 79, 81]]
         let chord: [Int] = chords[Int.random(in: 0..<chords.count)]
+        // Blooming several flowers in a row lifts the whole chord along the scale (up to an octave).
+        let lift: Int = min(bloomStreak.hit(), 5)
+        let engine = SoundEngine.shared
+        engine.play(.pad, freq: Music.freq(Music.pentatonicShift(chord[0], by: lift) - 12), gain: 0.14, pan: pan)
         for (k, m) in chord.enumerated() {
+            let note: Int = Music.pentatonicShift(m, by: lift)
             let delay: Double = Double(k) * 0.08
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                SoundEngine.shared.play(.bell, freq: Music.freq(m), gain: 0.28, pan: pan)
-            }
+            engine.playLater(delay, .bell, freq: Music.freq(note), gain: 0.26, pan: pan)
+            engine.playLater(delay + 0.01, .kalimba, freq: Music.freq(note), gain: 0.12, pan: -pan * 0.5)
         }
-        let top: Int = chord[chord.count - 1] + 12
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
-            SoundEngine.shared.play(.sparkle, freq: Music.freq(top), gain: 0.16, pan: pan)
-        }
+        let top: Int = Music.pentatonicShift(chord[chord.count - 1], by: lift) + 12
+        engine.playLater(0.28, .sparkle, freq: Music.freq(top), gain: 0.15, pan: pan)
+        engine.playLater(0.36, .shimmer, freq: Music.freq(top), gain: 0.1, pan: -pan)
     }
 
     // MARK: Touch
@@ -481,7 +513,7 @@ private final class PondSim {
         switch e.phase {
         case .began:
             if touches.count >= 5 { return }
-            touches[e.id] = PondTouch(last: e.point, travel: 0)
+            touches[e.id] = PondTouch(last: e.point, travel: 0, lastTime: e.time, speed: 0)
             addRipple(at: e.point, strength: 1)
             playDrop(at: e.point, gain: 0.6)
             lastTouchPoint = e.point
@@ -491,6 +523,12 @@ private final class PondSim {
         case .moved:
             guard var tr = touches[e.id] else { return }
             let d: CGFloat = e.point.distance(to: tr.last)
+            let dtT: TimeInterval = e.time - tr.lastTime
+            if dtT > 0.0005 {
+                let inst: CGFloat = min(d / CGFloat(dtT), 4000)
+                tr.speed = tr.speed * 0.7 + inst * 0.3
+                tr.lastTime = e.time
+            }
             tr.travel += d
             tr.last = e.point
             lastTouchPoint = e.point
@@ -498,12 +536,23 @@ private final class PondSim {
             if tr.travel > 36 && throttle.allow("pond.drag.\(e.id)", gap: 0.07) {
                 tr.travel = 0
                 addRipple(at: e.point, strength: 0.6)
-                if throttle.allow("pond.dragSound", gap: 0.14) {
-                    playDrop(at: e.point, gain: 0.32)
+                // Faster fingers ripple a little more often, but never faster than ~8 sounds a second.
+                let gap: TimeInterval = tr.speed > 900 ? 0.12 : 0.17
+                if throttle.allow("pond.dragSound", gap: gap) {
+                    playGlide(at: e.point, speed: tr.speed)
                 }
             }
             touches[e.id] = tr
         case .ended:
+            if let tr = touches[e.id], throttle.allow("pond.lift", gap: 0.12) {
+                // Lifting the finger leaves one last soft droplet.
+                let h: CGFloat = max(size.height, 1)
+                let w: CGFloat = max(size.width, 1)
+                let midi: Int = Music.pentatonicNote(1 - tr.last.y / h, base: 72, octaves: 2)
+                let pan: CGFloat = clamp(tr.last.x / w * 2 - 1, -1, 1)
+                SoundEngine.shared.play(.plink, freq: Music.freq(midi), gain: 0.12, pan: pan)
+                addRipple(at: tr.last, strength: 0.4)
+            }
             touches[e.id] = nil
         }
     }

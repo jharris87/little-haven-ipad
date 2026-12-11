@@ -109,24 +109,34 @@ struct PlayScreen: View {
     private var compactTopBar: some View {
         HStack(spacing: 8) {
             homeButton(size: phoneOrb)
-            Image(systemName: activity.symbol)
-                .font(.system(size: 22, weight: .bold))
-                .foregroundStyle(.white)
-                .shadow(color: .black.opacity(0.25), radius: 4, y: 1)
-                .accessibilityLabel(activity.title)
+            if activity.choices.isEmpty {
+                Label(activity.title, systemImage: activity.symbol)
+                    .font(.rounded(17, .heavy))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .shadow(color: .black.opacity(0.25), radius: 4, y: 1)
+            } else {
+                choiceMenu(size: phoneOrb, chip: true)
+            }
             Spacer(minLength: 4)
-            choiceMenu(size: phoneOrb)
-            pauseButton(size: phoneOrb)
-            muteButton(size: phoneOrb)
-            moreMenu(size: phoneOrb)
+            controlCluster(vertical: false) {
+                pauseButton(size: 38)
+                muteButton(size: 38)
+                moreMenu(size: 38)
+            }
         }
     }
 
     private var compactDock: some View {
         HStack(spacing: 8) {
-            quickPhraseButtons(size: 46)
+            controlCluster(vertical: false) {
+                quickPhraseButtons(size: 40)
+            }
             Spacer(minLength: 0)
-            commButtons(size: 46)
+            controlCluster(vertical: false) {
+                commButtons(size: 40)
+            }
             CaregiverButton(compact: true) {
                 setPaused(true)
                 showCaregiver = true
@@ -135,26 +145,49 @@ struct PlayScreen: View {
     }
 
     private var leftRail: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 10) {
             homeButton(size: phoneOrb)
-            choiceMenu(size: phoneOrb)
+            if !activity.choices.isEmpty {
+                choiceMenu(size: phoneOrb, chip: false)
+            }
             Spacer(minLength: 0)
-            pauseButton(size: phoneOrb)
-            muteButton(size: phoneOrb)
-            moreMenu(size: phoneOrb)
+            controlCluster(vertical: true) {
+                pauseButton(size: 38)
+                muteButton(size: 38)
+                moreMenu(size: 38)
+            }
         }
     }
 
     private var rightRail: some View {
-        VStack(spacing: 8) {
-            quickPhraseButtons(size: phoneOrb)
+        VStack(spacing: 10) {
+            controlCluster(vertical: true) {
+                quickPhraseButtons(size: 38)
+            }
             Spacer(minLength: 0)
-            commButtons(size: phoneOrb)
+            controlCluster(vertical: true) {
+                commButtons(size: 38)
+            }
             CaregiverButton(compact: true) {
                 setPaused(true)
                 showCaregiver = true
             }
         }
+    }
+
+    /// Groups related buttons on one soft glass capsule so the edges stay tidy.
+    @ViewBuilder private func controlCluster<Content: View>(vertical: Bool, @ViewBuilder _ content: () -> Content) -> some View {
+        Group {
+            if vertical {
+                VStack(spacing: 6) { content() }
+            } else {
+                HStack(spacing: 6) { content() }
+            }
+        }
+            .padding(5)
+            .background(Capsule().fill(.ultraThinMaterial))
+            .overlay(Capsule().strokeBorder(.white.opacity(0.35), lineWidth: 1))
+            .shadow(color: .black.opacity(0.15), radius: 8, y: 3)
     }
 
     private func homeButton(size: CGFloat) -> some View {
@@ -168,44 +201,75 @@ struct PlayScreen: View {
 
     private func pauseButton(size: CGFloat) -> some View {
         Button { setPaused(!ctx.paused) } label: {
-            Image(systemName: ctx.paused ? "play.fill" : "pause.fill")
+            flatIcon(ctx.paused ? "play.fill" : "pause.fill", size: size)
         }
-        .buttonStyle(OrbButtonStyle(size: size))
+        .buttonStyle(TileButtonStyle())
         .accessibilityLabel(ctx.paused ? "Resume" : "Pause")
     }
 
     private func muteButton(size: CGFloat) -> some View {
         Button { ctx.muted.toggle() } label: {
-            Image(systemName: ctx.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+            flatIcon(ctx.muted ? "speaker.slash.fill" : "speaker.wave.2.fill", size: size)
         }
-        .buttonStyle(OrbButtonStyle(size: size))
+        .buttonStyle(TileButtonStyle())
         .accessibilityLabel(ctx.muted ? "Turn sound on" : "Turn sound off for now")
     }
 
-    @ViewBuilder private func choiceMenu(size: CGFloat) -> some View {
-        if !activity.choices.isEmpty {
-            Menu {
-                Picker(activity.choicesLabel, selection: Binding(get: { ctx.choice }, set: { pick($0) })) {
-                    ForEach(activity.choices) { c in
-                        Label(c.title, systemImage: c.symbol).tag(c.id)
-                    }
-                }
-                if let c = currentChoice {
-                    let fav = app.isFavoriteChoice(activity, c.id)
-                    Button {
-                        SoundEngine.shared.ui(.sparkle, midi: fav ? 72 : 84)
-                        app.toggleFavoriteChoice(activity, c.id)
-                    } label: {
-                        Label(fav ? "Unfavorite \(c.title)" : "Favorite \(c.title)", systemImage: fav ? "star.slash" : "star")
-                    }
-                }
-            } label: {
-                roundIcon(currentChoice?.symbol ?? "square.grid.2x2",
-                          colors: currentChoice?.colors ?? activity.colors, size: size)
+    private func flatIcon(_ symbol: String, size: CGFloat) -> some View {
+        Image(systemName: symbol)
+            .font(.system(size: size * 0.42, weight: .bold, design: .rounded))
+            .foregroundStyle(.white)
+            .frame(width: size, height: size)
+            .background(Circle().fill(Color.white.opacity(0.14)))
+            .contentShape(Circle())
+    }
+
+    @ViewBuilder private var choiceMenuItems: some View {
+        Picker(activity.choicesLabel, selection: Binding(get: { ctx.choice }, set: { pick($0) })) {
+            ForEach(activity.choices) { c in
+                Label(c.title, systemImage: c.symbol).tag(c.id)
             }
-            .accessibilityLabel(activity.choicesLabel)
-            .accessibilityValue(currentChoice?.title ?? "")
         }
+        if let c = currentChoice {
+            let fav = app.isFavoriteChoice(activity, c.id)
+            Button {
+                SoundEngine.shared.ui(.sparkle, midi: fav ? 72 : 84)
+                app.toggleFavoriteChoice(activity, c.id)
+            } label: {
+                Label(fav ? "Unfavorite \(c.title)" : "Favorite \(c.title)", systemImage: fav ? "star.slash" : "star")
+            }
+        }
+    }
+
+    @ViewBuilder private func choiceMenu(size: CGFloat, chip: Bool) -> some View {
+        let symbol = currentChoice?.symbol ?? "square.grid.2x2"
+        let colors = currentChoice?.colors ?? activity.colors
+        Menu {
+            choiceMenuItems
+        } label: {
+            if chip {
+                HStack(spacing: 7) {
+                    roundIcon(symbol, colors: colors, size: 32)
+                    Text(currentChoice?.title ?? activity.title)
+                        .font(.rounded(16, .bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11, weight: .heavy))
+                        .opacity(0.8)
+                }
+                .foregroundStyle(.white)
+                .padding(.leading, 5)
+                .padding(.trailing, 12)
+                .frame(height: size)
+                .background(Capsule().fill(.ultraThinMaterial))
+                .overlay(Capsule().strokeBorder(.white.opacity(0.35), lineWidth: 1))
+            } else {
+                roundIcon(symbol, colors: colors, size: size)
+            }
+        }
+        .accessibilityLabel(activity.choicesLabel)
+        .accessibilityValue(currentChoice?.title ?? "")
     }
 
     private func moreMenu(size: CGFloat) -> some View {
@@ -222,12 +286,7 @@ struct PlayScreen: View {
                       systemImage: app.isFavorite(activity) ? "star.slash" : "star")
             }
         } label: {
-            Image(systemName: "slider.horizontal.3")
-                .font(.system(size: size * 0.42, weight: .bold, design: .rounded))
-                .foregroundStyle(.white)
-                .frame(width: size, height: size)
-                .background(Circle().fill(.ultraThinMaterial))
-                .overlay(Circle().strokeBorder(Color.white.opacity(0.4), lineWidth: 1))
+            flatIcon("slider.horizontal.3", size: size)
         }
         .accessibilityLabel("Tools and favorites")
     }

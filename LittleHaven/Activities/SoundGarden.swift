@@ -161,6 +161,8 @@ private final class GardenSim {
     private var motion: CGFloat = 1
     private var time: CGFloat = 0
     private var animT: CGFloat = 0
+    private let throttle = Throttle()
+    private var strum: [Int: Int] = [:]      // touch id -> plant under the finger (-1 = none)
 
     private var rainAmt: CGFloat = 0
     private var windAmt: CGFloat = 0
@@ -204,6 +206,7 @@ private final class GardenSim {
         let pan: CGFloat = clamp(p.base.x / w * 2 - 1, -1, 1)
         let chime: Int = p.on ? p.midi + 12 : p.midi
         SoundEngine.shared.play(.glass, freq: Music.freq(chime), gain: 0.22, pan: pan)
+        playPlantVoice(p, pan: pan, on: p.on)
 
         plants[i].wobble = 1
         let head = headPoint(plants[i])
@@ -390,13 +393,79 @@ private final class GardenSim {
                                         hue: p.hue, size: rand(2.5, 4.5), isNote: false, seed: rand(0, 6)))
     }
 
+    /// Each plant answers with its own little voice when it wakes, and a soft wooden "tok" when it rests.
+    private func playPlantVoice(_ p: GardenPlant, pan: CGFloat, on: Bool) {
+        let engine = SoundEngine.shared
+        if !on {
+            engine.play(.tok, freq: Music.freq(p.midi - 12), gain: 0.12, pan: pan)
+            return
+        }
+        switch p.kind {
+        case .flower:
+            engine.play(.kalimba, freq: Music.freq(p.midi), gain: 0.26, pan: pan)
+            engine.playLater(0.12, .shimmer, freq: Music.freq(p.midi + 24), gain: 0.07, pan: -pan * 0.5)
+        case .cloudTree:
+            for k in 0..<3 {
+                let m: Int = Music.pentatonicShift(p.midi, by: k * 2)
+                engine.playLater(Double(k) * 0.09, .plink, freq: Music.freq(m), gain: 0.14,
+                                 pan: clamp(pan + CGFloat(k - 1) * 0.2, -1, 1))
+            }
+        case .pinwheel:
+            engine.play(.whoosh, freq: 600, gain: 0.12, pan: pan, param: 0.9)
+        case .reeds:
+            engine.play(.drop, freq: Music.freq(p.midi - 12), gain: 0.22, pan: pan)
+            engine.play(.whoosh, freq: 240, gain: 0.07, pan: pan, param: 0.8)
+        case .birdhouse:
+            engine.play(.sparkle, freq: Music.freq(p.midi + 24), gain: 0.1, pan: pan)
+            engine.playLater(0.1, .sparkle, freq: Music.freq(Music.pentatonicShift(p.midi + 24, by: 1)), gain: 0.09, pan: pan)
+        case .lily:
+            engine.play(.plink, freq: Music.freq(p.midi), gain: 0.2, pan: pan)
+        case .fireflyBush:
+            engine.play(.shimmer, freq: Music.freq(p.midi + 12), gain: 0.1, pan: pan)
+        }
+    }
+
+    private func panFor(_ x: CGFloat) -> CGFloat {
+        clamp(x / max(size.width, 1) * 2 - 1, -1, 1)
+    }
+
+    /// Brushing a finger across plants strums them softly without switching them on or off.
+    private func strumPlant(_ i: Int) {
+        guard plants.indices.contains(i), throttle.allow("garden.strum", gap: 0.08) else { return }
+        let p = plants[i]
+        plants[i].wobble = max(plants[i].wobble, 0.6)
+        let kind: VoiceKind = p.on ? .kalimba : .harp
+        SoundEngine.shared.play(kind, freq: Music.freq(p.midi + 12), gain: 0.18, pan: panFor(p.base.x))
+    }
+
     // MARK: Touch
 
     func touch(_ e: TouchEvent, ctx: PlayContext) {
-        guard e.phase == .began else { return }
-        guard let i = hitPlant(e.point) else { return }
-        toggle(i)
-        ctx.bumpTools()
+        switch e.phase {
+        case .began:
+            if let i = hitPlant(e.point) {
+                strum[e.id] = i
+                toggle(i)
+                ctx.bumpTools()
+            } else {
+                strum[e.id] = -1
+                if throttle.allow("garden.ground", gap: 0.15) {
+                    // Touching the grass or sky plays a soft wooden note, higher toward the top.
+                    let h: CGFloat = max(size.height, 1)
+                    let midi: Int = Music.pentatonicNote(1 - clamp(e.point.y / h, 0, 1), base: 60, octaves: 2)
+                    SoundEngine.shared.play(.tok, freq: Music.freq(midi), gain: 0.14, pan: panFor(e.point.x))
+                }
+            }
+        case .moved:
+            guard let last = strum[e.id] else { return }
+            let j: Int = hitPlant(e.point) ?? -1
+            if j != last {
+                strum[e.id] = j
+                if j >= 0 { strumPlant(j) }
+            }
+        case .ended:
+            strum[e.id] = nil
+        }
     }
 
     private func hitPlant(_ pt: CGPoint) -> Int? {
