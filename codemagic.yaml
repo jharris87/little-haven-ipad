@@ -75,7 +75,7 @@ workflows:
           sleep 25
           xcrun simctl io "$UDID" screenshot shots/warmup.png > /dev/null 2>&1
           for LAND in NO YES; do
-            for S in home play:pond play:garden play:fidgets play:pond:voice play:pond:ending voice rest; do
+            for S in home play:pond play:garden play:fidgets play:pond:voice play:pond:ending voice rest caregiver play:playground play:stars; do
               NAME=$(echo "$S" | tr ':' '_')
               [ "$LAND" = "YES" ] && NAME="land_$NAME" || NAME="port_$NAME"
               xcrun simctl launch --terminate-running-process "$UDID" org.jonespetroleum.littlehaven -LHShot "$S" -LHLandscape "$LAND"
