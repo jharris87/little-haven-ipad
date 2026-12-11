@@ -1067,13 +1067,14 @@ fileprivate final class SPGSim {
         fingers[id] = f
         if grabs.isEmpty {
             addRing(p, maxR: 50, life: 0.7, color: Color(hex: 0xC8FF7A).opacity(0.7), width: 2)
+            if throttle.allow("slime.miss", gap: 0.12) {
+                SoundEngine.shared.play(.plink, freq: midiFreq(rnd(0, 1), base: 60, octaves: 1), gain: 0.1, pan: pan(p.x))
+            }
         } else {
             spawnBurst(at: p, colors: [Color(hex: 0xE6FF9A), Color(hex: 0x7CF5C8), Color.white], count: 8,
                        speed: 140, gravity: 0, size: 4)
             SoundEngine.shared.play(.squish, freq: midiFreq(rnd(0.3, 0.8), base: 55), gain: 0.45, pan: pan(p.x), param: 0.35)
             SoundEngine.shared.play(.drop, freq: midiFreq(rnd(0, 0.5), base: 48, octaves: 1), gain: 0.14, pan: pan(p.x))
-        } else if throttle.allow("slime.miss", gap: 0.12) {
-            SoundEngine.shared.play(.plink, freq: midiFreq(rnd(0, 1), base: 60, octaves: 1), gain: 0.1, pan: pan(p.x))
         }
     }
 
