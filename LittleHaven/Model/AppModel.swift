@@ -75,7 +75,16 @@ struct Haven: Codable, Identifiable, Equatable {
         return favs + rest
     }
 
-    func phrase(_ id: String) -> Phrase? { (Phrase.coreSet + customPhrases).first { $0.id == id } }
+    func phrase(_ id: String) -> Phrase? {
+        if let p = (Phrase.coreSet + customPhrases).first(where: { $0.id == id }) { return p }
+        return Phrase.vocabulary.first { $0.id == id }
+    }
+
+    /// One-tap core phrases for the My Voice Talk tab, favorites first.
+    var talkPhrases: [Phrase] { allPhrases.filter { $0.core } }
+
+    /// The caregiver's own phrases for the My Voice "My words" tab, favorites first.
+    var myWords: [Phrase] { allPhrases.filter { !$0.core } }
 }
 
 enum Route: Equatable {
@@ -136,6 +145,14 @@ final class AppModel {
         let s = haven.settings
         SoundEngine.shared.configure(effects: !s.quietEffects, ceilingIndex: s.soundCeiling, softer: s.softerSounds)
         Haptics.enabled = s.haptics
+    }
+
+    // MARK: Speech
+
+    /// Says text aloud when the haven's "Speak aloud" setting is on.
+    func speak(_ text: String) {
+        guard haven.settings.speech, !text.isEmpty else { return }
+        Speaker.shared.say(text)
     }
 
     // MARK: Navigation

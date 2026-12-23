@@ -22,7 +22,7 @@ struct RipplePondView: View {
         })
         .onAppear {
             registerTools()
-            SoundEngine.shared.setActivityAmbience([.pond: 0.6, .brook: 0.16])
+            sim.applyAmbience()
         }
         .onChange(of: ctx.choice) { _, _ in
             sim.reset()
@@ -33,9 +33,17 @@ struct RipplePondView: View {
 
     private func registerTools() {
         let s: PondSim = sim
+        let c: PlayContext = ctx
         ctx.tools = [
             ToolItem(id: "pond.clear", title: "Clear", symbol: "sparkles", action: { s.reset() }),
             ToolItem(id: "pond.ripple", title: "+ Ripple", symbol: "drop.circle.fill", action: { s.randomRipple() }),
+            ToolItem(id: "pond.rain", title: "Gentle rain", symbol: "cloud.rain.fill",
+                     isOn: { s.raining },
+                     action: {
+                         s.setRain(!s.raining)
+                         c.bumpTools()
+                     }),
+            ToolItem(id: "pond.feed", title: "Feed the koi", symbol: "fish.fill", action: { s.feedFromTool() }),
         ]
     }
 }
@@ -110,6 +118,36 @@ private struct PondTouch {
     var travel: CGFloat
     var lastTime: TimeInterval = 0
     var speed: CGFloat = 0
+    var origin: CGPoint = .zero     // where the finger last settled (for hold-to-feed)
+    var nextFeed: CGFloat = 0       // sim time when a resting finger next sprinkles food
+}
+
+/// A glowing food pellet floating on the surface; koi swim over and nibble it.
+private struct PondPellet {
+    var pos: CGPoint
+    var age: CGFloat = 0
+    var life: CGFloat
+    var hue: Double
+    var bob: CGFloat
+}
+
+/// A blossom petal floating on the water; ripples push it gently.
+private struct PondPetal {
+    var pos: CGPoint
+    var vel: CGPoint
+    var rot: CGFloat
+    var spin: CGFloat
+    var size: CGFloat
+    var hue: Double
+    var phase: CGFloat
+}
+
+/// A raindrop on its way down; it lands on `target` after `fall` seconds.
+private struct PondRainDrop {
+    var target: CGPoint
+    var age: CGFloat = 0
+    var fall: CGFloat
+    var hue: Double
 }
 
 // MARK: - Simulation
@@ -134,9 +172,22 @@ private final class PondSim {
     private var hueCursor: Double = 0.48
     private let throttle = Throttle()
     private let bloomStreak = SoundStreak(window: 6)
+    private let tapStreak = SoundStreak(window: 0.9)
+    private let eatStreak = SoundStreak(window: 2.5)
+
+    // Rain and feeding
+    private(set) var raining: Bool = false
+    private var rainTimer: CGFloat = 0.4
+    private var rainDrops: [PondRainDrop] = []
+    private var rainStep: Int = 4
+    private var rainCount: Int = 0
+    private var pellets: [PondPellet] = []
+    private var petals: [PondPetal] = []
 
     private let maxRipples: Int = 42
     private let maxSparks: Int = 140
+    private let maxPellets: Int = 14
+    private let maxRainDrops: Int = 8
     private let tau: CGFloat = CGFloat.pi * 2
 
     // MARK: Lifecycle
@@ -145,6 +196,8 @@ private final class PondSim {
         ripples.removeAll()
         sparks.removeAll()
         touches.removeAll()
+        pellets.removeAll()
+        rainDrops.removeAll()
         lastTouchPoint = nil
         lastTouchTime = -100
         for i in pads.indices {
@@ -155,6 +208,40 @@ private final class PondSim {
 
     func releaseTouches() {
         touches.removeAll()
+    }
+
+    /// Pond water bed, with soft rain on top while it is raining.
+    func applyAmbience() {
+        var beds: [AmbienceKind: Float] = [.pond: 0.6, .brook: 0.16]
+        if raining {
+            beds[.pond] = 0.5
+            beds[.rain] = 0.3
+        }
+        SoundEngine.shared.setActivityAmbience(beds)
+    }
+
+    func setRain(_ on: Bool) {
+        raining = on
+        rainTimer = 0.25
+        applyAmbience()
+        let engine = SoundEngine.shared
+        if on {
+            engine.play(.shimmer, freq: Music.freq(79), gain: 0.08, pan: 0)
+            engine.playLater(0.10, .plink, freq: Music.freq(84), gain: 0.12, pan: -0.4)
+            engine.playLater(0.22, .plink, freq: Music.freq(88), gain: 0.10, pan: 0.4)
+            engine.playLater(0.34, .plink, freq: Music.freq(91), gain: 0.08, pan: 0)
+        } else {
+            engine.play(.glass, freq: Music.freq(76), gain: 0.08, pan: 0)
+            engine.playLater(0.12, .glass, freq: Music.freq(72), gain: 0.06, pan: 0)
+        }
+    }
+
+    /// Sprinkles food somewhere near the middle of the pond.
+    func feedFromTool() {
+        guard size.width > 1 else { return }
+        let p = CGPoint(x: rand(size.width * 0.3, size.width * 0.7),
+                        y: rand(size.height * 0.3, size.height * 0.7))
+        dropFood(at: p, count: 5)
     }
 
     // MARK: Layout
@@ -176,6 +263,13 @@ private final class PondSim {
             for i in motes.indices {
                 motes[i].pos = CGPoint(x: motes[i].pos.x * sx, y: motes[i].pos.y * sy)
             }
+            for i in petals.indices {
+                petals[i].pos = CGPoint(x: petals[i].pos.x * sx, y: petals[i].pos.y * sy)
+            }
+            for i in pellets.indices {
+                pellets[i].pos = CGPoint(x: pellets[i].pos.x * sx, y: pellets[i].pos.y * sy)
+            }
+            rainDrops.removeAll()
             ripples.removeAll()
             if let p = lastTouchPoint { lastTouchPoint = CGPoint(x: p.x * sx, y: p.y * sy) }
             return
@@ -242,6 +336,22 @@ private final class PondSim {
                                   size: rand(1.4, 3.0),
                                   hue: Double(rand(0.12, 0.2))))
         }
+
+        // Blossom petals floating on the surface
+        petals.removeAll()
+        let petalCount: Int = unit > 600 ? 12 : 9
+        let petalHues: [Double] = [0.94, 0.97, 0.90, 0.02, 0.86]
+        for i in 0..<petalCount {
+            let ang: CGFloat = rand(0, tau)
+            let spd: CGFloat = rand(2, 6)
+            petals.append(PondPetal(pos: CGPoint(x: rand(0.05, 0.95) * w, y: rand(0.05, 0.95) * h),
+                                    vel: CGPoint(x: cos(ang) * spd, y: sin(ang) * spd),
+                                    rot: rand(0, tau),
+                                    spin: rand(-0.25, 0.25),
+                                    size: unit * rand(0.014, 0.022),
+                                    hue: petalHues[i % petalHues.count],
+                                    phase: rand(0, tau)))
+        }
     }
 
     private func randomWander() -> CGPoint {
@@ -274,8 +384,18 @@ private final class PondSim {
         ripples.removeAll { $0.age >= $0.life }
 
         stepPads(dt)
+        stepFeeding()
         stepFish(dt)
         stepMotes(dt)
+        stepPetals(dt)
+        stepRain(dt)
+
+        // Pellets slowly soften away if nobody eats them.
+        for i in pellets.indices {
+            pellets[i].age += dt
+            pellets[i].bob += dt * 2.2
+        }
+        pellets.removeAll { $0.age >= $0.life }
 
         // Sparks
         for i in sparks.indices {
@@ -313,6 +433,107 @@ private final class PondSim {
         }
     }
 
+    /// A finger resting in one spot sprinkles food for the koi.
+    private func stepFeeding() {
+        if touches.isEmpty { return }
+        for (id, tr) in touches {
+            if t < tr.nextFeed { continue }
+            if tr.last.distance(to: tr.origin) > 26 { continue }
+            dropFood(at: tr.last, count: 3)
+            var updated = tr
+            updated.nextFeed = t + 1.1
+            touches[id] = updated
+        }
+    }
+
+    private func stepPetals(_ dt: CGFloat) {
+        if petals.isEmpty { return }
+        let w: CGFloat = size.width
+        let h: CGFloat = size.height
+        for i in petals.indices {
+            var p = petals[i]
+            // Ripples passing under a petal give it a soft push outward.
+            for r in ripples {
+                let d: CGFloat = r.center.distance(to: p.pos)
+                let cur: CGFloat = r.age * r.speed
+                let prev: CGFloat = (r.age - dt) * r.speed
+                if d > prev && d <= cur && d > 0.5 {
+                    let fade: CGFloat = 1 - r.age / r.life
+                    let dir: CGPoint = (p.pos - r.center) * (1 / d)
+                    p.vel += dir * (34 * r.strength * fade)
+                    p.spin += rand(-0.6, 0.6) * fade
+                }
+            }
+            let drift = CGPoint(x: sin(amb * 0.11 + p.phase) * 3, y: cos(amb * 0.09 + p.phase) * 3)
+            p.vel = p.vel * (1 - min(1, dt * 0.9))
+            p.pos += (p.vel + drift * motion) * dt
+            p.spin = p.spin * (1 - min(1, dt * 0.5))
+            p.rot += p.spin * dt + 0.05 * dt * motion
+            let m: CGFloat = p.size * 2
+            if p.pos.x < -m { p.pos.x = w + m }
+            if p.pos.x > w + m { p.pos.x = -m }
+            if p.pos.y < -m { p.pos.y = h + m }
+            if p.pos.y > h + m { p.pos.y = -m }
+            petals[i] = p
+        }
+    }
+
+    private func stepRain(_ dt: CGFloat) {
+        // Drops already falling always land, even if the rain was just switched off.
+        if !rainDrops.isEmpty {
+            for i in rainDrops.indices { rainDrops[i].age += dt }
+            var k: Int = 0
+            while k < rainDrops.count {
+                if rainDrops[k].age >= rainDrops[k].fall {
+                    let d: PondRainDrop = rainDrops.remove(at: k)
+                    rainImpact(d)
+                } else {
+                    k += 1
+                }
+            }
+        }
+        guard raining else { return }
+        rainTimer -= dt
+        if rainTimer > 0 || rainDrops.count >= maxRainDrops { return }
+        rainTimer = motion == 0 ? rand(0.8, 1.4) : rand(0.2, 0.5)
+        let p = CGPoint(x: rand(0.04, 0.96) * size.width, y: rand(0.04, 0.96) * size.height)
+        hueCursor += 0.037
+        let hue: Double = 0.48 + hueCursor.truncatingRemainder(dividingBy: 0.32)
+        rainDrops.append(PondRainDrop(target: p, fall: 0.34, hue: hue))
+    }
+
+    private func rainImpact(_ d: PondRainDrop) {
+        addRipple(at: d.target, strength: 0.42)
+        let sprayCount: Int = motion == 0 ? 2 : 5
+        for k in 0..<sprayCount {
+            if sparks.count >= maxSparks { break }
+            let a: CGFloat = CGFloat(k) * tau / CGFloat(sprayCount) + rand(-0.4, 0.4)
+            let s: CGFloat = rand(18, 42)
+            sparks.append(PondSpark(pos: d.target,
+                                    vel: CGPoint(x: cos(a) * s, y: sin(a) * s),
+                                    life: rand(0.35, 0.6),
+                                    hue: d.hue,
+                                    size: rand(1.5, 2.8),
+                                    spin: rand(0, tau)))
+        }
+        // The rain plays a slow wandering pentatonic melody, one soft drop at a time.
+        let moves: [Int] = [-2, -1, -1, 1, 1, 2]
+        rainStep = clamp(rainStep + (moves.randomElement() ?? 1), 0, 9)
+        rainCount += 1
+        let w: CGFloat = max(size.width, 1)
+        let pan: CGFloat = clamp(d.target.x / w * 2 - 1, -1, 1)
+        let midi: Int = Music.pentatonicStep(rainStep, base: 72)
+        let engine = SoundEngine.shared
+        let g: Float = Float(rand(0.08, 0.13))
+        engine.play(.plink, freq: Music.freq(midi), gain: g, pan: pan)
+        if rainCount % 4 == 0 {
+            engine.play(.kalimba, freq: Music.freq(midi - 12), gain: 0.07, pan: pan * 0.6)
+        }
+        if rainCount % 9 == 0 {
+            engine.playLater(0.06, .shimmer, freq: Music.freq(midi + 12), gain: 0.04, pan: -pan * 0.5)
+        }
+    }
+
     private func stepFish(_ dt: CGFloat) {
         var following: Bool = false
         var focus: CGPoint = .zero
@@ -324,17 +545,36 @@ private final class PondSim {
 
         for i in fish.indices {
             var f = fish[i]
-            let target: CGPoint
-            let maxSpeed: CGFloat
+            var target: CGPoint = f.wander
+            var maxSpeed: CGFloat = 34 * motion
+            var turnRate: CGFloat = 0.9
             var active: Bool = true
-            if following {
+
+            // Food always wins: each koi heads for the nearest pellet.
+            var foodIndex: Int = -1
+            if !pellets.isEmpty {
+                var bestD: CGFloat = CGFloat.greatestFiniteMagnitude
+                for k in pellets.indices {
+                    let d: CGFloat = pellets[k].pos.distance(to: f.pos)
+                    if d < bestD {
+                        bestD = d
+                        foodIndex = k
+                    }
+                }
+            }
+
+            if foodIndex >= 0 {
+                target = pellets[foodIndex].pos
+                maxSpeed = motion > 0 ? 105 : 60
+                turnRate = 2.4
+            } else if following {
                 target = focus + f.offset
                 maxSpeed = 115
+                turnRate = 2.6
             } else {
-                target = f.wander
-                maxSpeed = 34 * motion
                 if motion == 0 { active = false }
                 if f.pos.distance(to: f.wander) < 40 { f.wander = randomWander() }
+                target = f.wander
             }
             let toT: CGPoint = target - f.pos
             let dist: CGFloat = toT.length
@@ -343,7 +583,6 @@ private final class PondSim {
                 var diff: CGFloat = desired - f.heading
                 while diff > CGFloat.pi { diff -= tau }
                 while diff < -CGFloat.pi { diff += tau }
-                let turnRate: CGFloat = following ? 2.6 : 0.9
                 let maxTurn: CGFloat = turnRate * dt
                 f.heading += clamp(diff, -maxTurn, maxTurn)
                 let align: CGFloat = max(0.3, cos(diff))
@@ -359,6 +598,17 @@ private final class PondSim {
             let swimTarget: CGFloat = clamp(0.3 * motion + f.speed / 80, 0, 1)
             f.swim += (swimTarget - f.swim) * min(1, dt * 3)
             f.phase += dt * (1.6 * motion + f.speed * 0.09)
+
+            // Nibble: a koi close enough to its pellet eats it with a little wiggle.
+            if foodIndex >= 0 && foodIndex < pellets.count {
+                let reach: CGFloat = max(14, f.length * 0.5)
+                if f.pos.distance(to: pellets[foodIndex].pos) < reach {
+                    let eaten: PondPellet = pellets.remove(at: foodIndex)
+                    eat(eaten)
+                    f.phase += 1.4
+                    f.swim = 1
+                }
+            }
             fish[i] = f
         }
 
@@ -451,6 +701,58 @@ private final class PondSim {
         lastTouchTime = t
     }
 
+    /// Scatters a few glowing pellets around `p`, with a tiny sprinkle of notes.
+    private func dropFood(at p: CGPoint, count: Int) {
+        let unit: CGFloat = min(size.width, size.height)
+        for _ in 0..<count {
+            if pellets.count >= maxPellets { pellets.removeFirst() }
+            let a: CGFloat = rand(0, tau)
+            let r: CGFloat = rand(4, max(6, unit * 0.045))
+            let pos = CGPoint(x: p.x + cos(a) * r, y: p.y + sin(a) * r)
+            pellets.append(PondPellet(pos: pos, life: 10,
+                                      hue: Double(rand(0.07, 0.15)), bob: rand(0, tau)))
+        }
+        addRipple(at: p, strength: 0.35)
+        let w: CGFloat = max(size.width, 1)
+        let pan: CGFloat = clamp(p.x / w * 2 - 1, -1, 1)
+        let engine = SoundEngine.shared
+        let n: Int = min(count, 4)
+        for k in 0..<n {
+            let midi: Int = Music.pentatonicStep(5 + k * 2, base: 72)
+            engine.playLater(Double(k) * 0.06, .tok, freq: Music.freq(midi), gain: 0.09, pan: pan)
+        }
+        engine.play(.fizz, freq: 2400, gain: 0.04, pan: pan, param: 0.3)
+    }
+
+    /// A koi ate a pellet: a soft gulp, a ring, golden sparkles and a note that climbs
+    /// while the koi keep feeding.
+    private func eat(_ pel: PondPellet) {
+        addRipple(at: pel.pos, strength: 0.55)
+        for k in 0..<7 {
+            if sparks.count >= maxSparks { break }
+            let a: CGFloat = CGFloat(k) * tau / 7 + rand(-0.3, 0.3)
+            let s: CGFloat = rand(30, 70)
+            sparks.append(PondSpark(pos: pel.pos,
+                                    vel: CGPoint(x: cos(a) * s, y: sin(a) * s),
+                                    life: rand(0.6, 1.0),
+                                    hue: pel.hue + Double(rand(-0.03, 0.05)),
+                                    size: rand(2.5, 4.5),
+                                    spin: rand(0, tau)))
+        }
+        let w: CGFloat = max(size.width, 1)
+        let pan: CGFloat = clamp(pel.pos.x / w * 2 - 1, -1, 1)
+        let n: Int = eatStreak.hit()
+        let engine = SoundEngine.shared
+        engine.play(.drop, freq: Music.freq(Music.pentatonicStep(min(n, 8), base: 60)), gain: 0.2, pan: pan)
+        engine.comboNote(n, base: 72, span: 10, kind: .plink, gain: 0.18, pan: pan)
+        if n > 0 && n % 6 == 0 {
+            let top: Int = Music.pentatonicStep(min(n, 10) + 3, base: 72)
+            engine.playLater(0.08, .kalimba, freq: Music.freq(top), gain: 0.16, pan: -pan * 0.5)
+            engine.playLater(0.16, .shimmer, freq: Music.freq(top + 12), gain: 0.07, pan: pan * 0.5)
+        }
+        if haptics { Haptics.tap() }
+    }
+
     /// Bobs touched pads and blooms their lotus flowers.
     private func touchPads(at p: CGPoint) {
         for i in pads.indices {
@@ -513,9 +815,17 @@ private final class PondSim {
         switch e.phase {
         case .began:
             if touches.count >= 5 { return }
-            touches[e.id] = PondTouch(last: e.point, travel: 0, lastTime: e.time, speed: 0)
+            touches[e.id] = PondTouch(last: e.point, travel: 0, lastTime: e.time, speed: 0,
+                                      origin: e.point, nextFeed: t + 0.6)
             addRipple(at: e.point, strength: 1)
             playDrop(at: e.point, gain: 0.6)
+            // Quick taps in a row add a soft kalimba line that climbs the scale.
+            let tapN: Int = tapStreak.hit()
+            if tapN > 0 {
+                let w: CGFloat = max(size.width, 1)
+                let pan: CGFloat = clamp(e.point.x / w * 2 - 1, -1, 1)
+                SoundEngine.shared.comboNote(tapN, base: 72, span: 8, kind: .kalimba, gain: 0.08, pan: -pan * 0.5)
+            }
             lastTouchPoint = e.point
             lastTouchTime = t
             touchPads(at: e.point)
@@ -531,6 +841,11 @@ private final class PondSim {
             }
             tr.travel += d
             tr.last = e.point
+            if e.point.distance(to: tr.origin) > 26 {
+                // The finger moved on: feeding starts again once it rests somewhere new.
+                tr.origin = e.point
+                tr.nextFeed = t + 0.6
+            }
             lastTouchPoint = e.point
             lastTouchTime = t
             if tr.travel > 36 && throttle.allow("pond.drag.\(e.id)", gap: 0.07) {
@@ -561,21 +876,54 @@ private final class PondSim {
 
     func draw(_ gc: inout GraphicsContext, size: CGSize, now: TimeInterval) {
         drawWater(&gc, size: size)
+        drawLightShafts(&gc, size: size)
         drawCaustics(&gc, size: size)
         drawFishShadows(&gc)
+        drawFishGlow(&gc)
         for f in fish { drawFish(&gc, f) }
+        drawRippleTroughs(&gc)
         drawRipples(&gc)
+        drawPellets(&gc)
         drawPadShadows(&gc)
         for p in pads { drawPad(&gc, p) }
         for p in pads where p.hasFlower { drawFlower(&gc, p) }
+        drawPetals(&gc)
+        drawRain(&gc)
         drawMotes(&gc)
         drawSparks(&gc)
+    }
+
+    /// Slow, soft beams of sunlight slanting down through the water.
+    private func drawLightShafts(_ gc: inout GraphicsContext, size: CGSize) {
+        let w: CGFloat = size.width
+        let h: CGFloat = size.height
+        var g = gc
+        g.blendMode = .plusLighter
+        let beams: Int = 5
+        let op: Double = gentle ? 0.035 : 0.06
+        for k in 0..<beams {
+            let fk: CGFloat = CGFloat(k)
+            let sway: CGFloat = sin(amb * 0.07 + fk * 1.9) * w * 0.04
+            let x0: CGFloat = w * (-0.1 + fk * 0.26) + sway
+            let bw: CGFloat = w * (0.06 + 0.03 * CGFloat(k % 2))
+            let slant: CGFloat = h * 0.45
+            var p = Path()
+            p.move(to: CGPoint(x: x0, y: 0))
+            p.addLine(to: CGPoint(x: x0 + bw, y: 0))
+            p.addLine(to: CGPoint(x: x0 + bw + slant, y: h))
+            p.addLine(to: CGPoint(x: x0 + slant, y: h))
+            p.closeSubpath()
+            let pulse: Double = 0.7 + 0.3 * Double(sin(amb * 0.23 + fk * 2.3))
+            let beam = Gradient(colors: [Color(hex: 0xC8FFF6, opacity: op * pulse), Color(hex: 0xC8FFF6, opacity: 0)])
+            g.fill(p, with: .linearGradient(beam, startPoint: CGPoint(x: x0, y: 0),
+                                            endPoint: CGPoint(x: x0 + slant * 0.6, y: h * 0.85)))
+        }
     }
 
     private func drawWater(_ gc: inout GraphicsContext, size: CGSize) {
         let rect = CGRect(origin: .zero, size: size)
         let water = Gradient(colors: [
-            Color(hex: 0x0E9A9A), Color(hex: 0x0B6A8A), Color(hex: 0x1C3A86), Color(hex: 0x2B1C6E),
+            Color(hex: 0x10C4B8), Color(hex: 0x0A86B0), Color(hex: 0x2349BE), Color(hex: 0x3A1F8E),
         ])
         gc.fill(Path(rect), with: .linearGradient(water,
                                                   startPoint: CGPoint(x: size.width * 0.3, y: 0),
@@ -734,6 +1082,23 @@ private final class PondSim {
         }
     }
 
+    /// A warm luminous halo under each koi, so they glow like lanterns in the water.
+    private func drawFishGlow(_ gc: inout GraphicsContext) {
+        if fish.isEmpty { return }
+        var g = gc
+        g.blendMode = .plusLighter
+        let op: Double = gentle ? 0.14 : 0.26
+        g.drawLayer { l in
+            l.addFilter(.blur(radius: 12))
+            for f in self.fish {
+                let tf: CGAffineTransform = self.fishTransform(f)
+                let body: Path = self.fishBodyLocal(f).applying(tf)
+                let col: Color = self.fishColors(f.palette).body
+                l.fill(body, with: .color(col.opacity(op)))
+            }
+        }
+    }
+
     private func drawFish(_ gc: inout GraphicsContext, _ f: PondFish) {
         let tf: CGAffineTransform = fishTransform(f)
         let colors = fishColors(f.palette)
@@ -802,7 +1167,7 @@ private final class PondSim {
         if life >= 1 { return }
         let fade: CGFloat = (1 - life) * (1 - life)
         let radius: CGFloat = r.age * r.speed
-        let sat: Double = gentle ? 0.35 : 0.7
+        let sat: Double = gentle ? 0.35 : 0.82
         for i in 0..<r.rings {
             let fi: CGFloat = CGFloat(i)
             let rr: CGFloat = radius - fi * r.spacing
@@ -827,6 +1192,108 @@ private final class PondSim {
                                            Color.hue(r.hue, s: 0.5, b: 1, opacity: 0)])
             g.fill(Shapes.circle(r.center, sr),
                    with: .radialGradient(splash, center: r.center, startRadius: 0, endRadius: sr))
+        }
+    }
+
+    /// A soft dark band just inside each leading ring, so ripples read as real waves with depth.
+    private func drawRippleTroughs(_ gc: inout GraphicsContext) {
+        if ripples.isEmpty { return }
+        let trough: Color = Color(hex: 0x061A48)
+        for r in ripples {
+            let life: CGFloat = r.age / r.life
+            if life >= 1 { continue }
+            let radius: CGFloat = r.age * r.speed - r.spacing * 0.5
+            if radius <= 4 { continue }
+            let fade: CGFloat = (1 - life) * (1 - life) * r.strength
+            let alpha: Double = Double(fade) * 0.22
+            if alpha < 0.01 { continue }
+            let width: CGFloat = max(2, r.spacing * 0.7) * (1 - life * 0.4)
+            gc.stroke(Shapes.circle(r.center, radius), with: .color(trough.opacity(alpha)), lineWidth: width)
+        }
+    }
+
+    // MARK: Food, petals and rain
+
+    private func drawPellets(_ gc: inout GraphicsContext) {
+        if pellets.isEmpty { return }
+        let unit: CGFloat = min(size.width, size.height)
+        let pr: CGFloat = max(2.5, unit * 0.0075)
+        var g = gc
+        g.blendMode = .plusLighter
+        for pel in pellets {
+            let fadeIn: CGFloat = clamp(pel.age / 0.25, 0, 1)
+            let fadeOut: CGFloat = clamp((pel.life - pel.age) / 1.5, 0, 1)
+            let k: CGFloat = min(fadeIn, fadeOut)
+            if k < 0.01 { continue }
+            let bob: CGFloat = 1 + 0.12 * sin(pel.bob) * motion
+            let r: CGFloat = pr * bob
+            let haloR: CGFloat = r * 4.2
+            let halo = Gradient(colors: [Color.hue(pel.hue, s: 0.8, b: 1, opacity: Double(k) * 0.55),
+                                         Color.hue(pel.hue, s: 0.8, b: 1, opacity: 0)])
+            g.fill(Shapes.circle(pel.pos, haloR),
+                   with: .radialGradient(halo, center: pel.pos, startRadius: 0, endRadius: haloR))
+            g.fill(Shapes.circle(pel.pos, r), with: .color(Color.hue(pel.hue, s: 0.45, b: 1, opacity: Double(k))))
+            let hl = CGPoint(x: pel.pos.x - r * 0.3, y: pel.pos.y - r * 0.3)
+            g.fill(Shapes.circle(hl, r * 0.35), with: .color(Color.white.opacity(Double(k) * 0.9)))
+        }
+    }
+
+    private func petalShape(_ p: PondPetal) -> Path {
+        let s: CGFloat = p.size
+        var path = Path()
+        path.move(to: CGPoint(x: -s, y: 0))
+        path.addQuadCurve(to: CGPoint(x: s * 0.85, y: -s * 0.12), control: CGPoint(x: -s * 0.1, y: -s * 0.95))
+        path.addLine(to: CGPoint(x: s * 0.62, y: 0))
+        path.addLine(to: CGPoint(x: s * 0.85, y: s * 0.12))
+        path.addQuadCurve(to: CGPoint(x: -s, y: 0), control: CGPoint(x: -s * 0.1, y: s * 0.95))
+        path.closeSubpath()
+        let tf = CGAffineTransform(translationX: p.pos.x, y: p.pos.y).rotated(by: p.rot)
+        return path.applying(tf)
+    }
+
+    private func drawPetals(_ gc: inout GraphicsContext) {
+        if petals.isEmpty { return }
+        // Soft shadows on the water below (no blur layer, to keep the frame light).
+        let shadowColor: Color = Color(hex: 0x03122A, opacity: 0.2)
+        for p in petals {
+            var shadow = p
+            shadow.pos = CGPoint(x: p.pos.x + 3, y: p.pos.y + 5)
+            gc.fill(petalShape(shadow), with: .color(shadowColor))
+        }
+        let sat: Double = gentle ? 0.22 : 0.42
+        for p in petals {
+            let shape: Path = petalShape(p)
+            let tip = CGPoint(x: p.pos.x + cos(p.rot) * p.size, y: p.pos.y + sin(p.rot) * p.size)
+            let root = CGPoint(x: p.pos.x - cos(p.rot) * p.size, y: p.pos.y - sin(p.rot) * p.size)
+            let grad = Gradient(colors: [Color.hue(p.hue, s: sat, b: 1), Color(hex: 0xFFF6FA)])
+            gc.fill(shape, with: .linearGradient(grad, startPoint: root, endPoint: tip))
+            gc.stroke(shape, with: .color(Color.white.opacity(0.5)), lineWidth: 0.7)
+        }
+    }
+
+    /// Falling drops: each one shrinks onto its landing spot with a short bright streak.
+    private func drawRain(_ gc: inout GraphicsContext) {
+        if rainDrops.isEmpty { return }
+        let unit: CGFloat = min(size.width, size.height)
+        var g = gc
+        g.blendMode = .plusLighter
+        for d in rainDrops {
+            let k: CGFloat = clamp(d.age / max(d.fall, 0.01), 0, 1)
+            let lift: CGFloat = (1 - k) * unit * 0.07
+            let c = CGPoint(x: d.target.x - lift * 0.25, y: d.target.y - lift)
+            let r: CGFloat = max(1.5, unit * 0.006) * (1.8 - k * 0.8)
+            let op: Double = Double(0.35 + 0.55 * k)
+            var streak = Path()
+            streak.move(to: CGPoint(x: c.x - lift * 0.12, y: c.y - lift * 0.5))
+            streak.addLine(to: c)
+            g.stroke(streak, with: .color(Color.hue(d.hue, s: 0.3, b: 1, opacity: op * 0.5)),
+                     style: StrokeStyle(lineWidth: r * 0.8, lineCap: .round))
+            g.fill(Shapes.circle(c, r), with: .color(Color.hue(d.hue, s: 0.25, b: 1, opacity: op)))
+            // The landing spot brightens just before the drop hits.
+            if k > 0.6 {
+                let kk: Double = Double((k - 0.6) / 0.4)
+                g.stroke(Shapes.circle(d.target, r * 1.6), with: .color(Color.white.opacity(kk * 0.35)), lineWidth: 1)
+            }
         }
     }
 

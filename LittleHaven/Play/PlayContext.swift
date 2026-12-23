@@ -52,6 +52,31 @@ final class PlayContext {
     var motion: CGFloat { reduceMotion ? 0 : 1 }
 }
 
+/// Remembers the last activity (and choice) played in each Haven, so Home can offer it one tap away.
+/// Kept in its own small UserDefaults key; nothing is written in screenshot mode.
+enum LastPlayed {
+    struct Entry: Equatable {
+        let activity: ActivityID
+        let choice: String?
+    }
+
+    private static func key(_ haven: UUID) -> String { "little-haven.lastPlayed.\(haven.uuidString)" }
+
+    static func get(_ haven: UUID) -> Entry? {
+        if ScreenshotMode.isActive { return Entry(activity: .bubbles, choice: nil) }
+        guard let s = UserDefaults.standard.string(forKey: key(haven)) else { return nil }
+        let parts = s.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        guard let first = parts.first, let a = ActivityID(rawValue: first) else { return nil }
+        let c: String? = (parts.count > 1 && !parts[1].isEmpty) ? parts[1] : nil
+        return Entry(activity: a, choice: c)
+    }
+
+    static func set(_ haven: UUID, _ activity: ActivityID, choice: String) {
+        guard !ScreenshotMode.isActive else { return }
+        UserDefaults.standard.set("\(activity.rawValue)|\(choice)", forKey: key(haven))
+    }
+}
+
 /// Fixed-step clock for simulations drawn inside `TimelineView` + `Canvas`.
 /// Call `steps(now:)` each frame; it returns how many 1/60 s steps to run (capped to avoid bursts).
 struct SimClock {

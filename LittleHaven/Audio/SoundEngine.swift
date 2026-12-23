@@ -13,13 +13,12 @@ enum Instrument: String, Codable, CaseIterable {
     }
 }
 
-/// Main-thread facade over the live synthesizer, with hall reverb and a soft echo.
+/// Main-thread facade over the live synthesizer. The room (reverb), chorus and echo now live inside
+/// the synthesizer itself, so every sound gets its own amount of space.
 final class SoundEngine: NSObject {
     static let shared = SoundEngine()
 
     private let engine = AVAudioEngine()
-    private let reverb = AVAudioUnitReverb()
-    private let delay = AVAudioUnitDelay()
     private var source: AVAudioSourceNode?
     private var core: SynthCore?
     private var started = false
@@ -35,6 +34,9 @@ final class SoundEngine: NSObject {
     private var activityBeds: [AmbienceKind: Float] = [:]
 
     private override init() { super.init() }
+
+    /// True once the audio engine has been started (it is never started in screenshot mode).
+    var isStarted: Bool { started }
 
     // MARK: Lifecycle
 
@@ -59,18 +61,8 @@ final class SoundEngine: NSObject {
         source = src
 
         engine.attach(src)
-        engine.attach(delay)
-        engine.attach(reverb)
-        engine.connect(src, to: delay, format: format)
-        engine.connect(delay, to: reverb, format: format)
-        engine.connect(reverb, to: engine.mainMixerNode, format: format)
-
-        reverb.loadFactoryPreset(.largeHall)
-        reverb.wetDryMix = 30
-        delay.delayTime = 0.34
-        delay.feedback = 26
-        delay.wetDryMix = 13
-        delay.lowPassCutoff = 3800
+        engine.connect(src, to: engine.mainMixerNode, format: format)
+        engine.mainMixerNode.outputVolume = 1
 
         engine.prepare()
         do { try engine.start() } catch { print("Audio engine failed: \(error)") }
@@ -127,6 +119,12 @@ final class SoundEngine: NSObject {
         let v: Float = tempMuted ? 0 : (softer ? 0.7 : 1)
         let a: Float = tempMuted ? 0 : 1
         core?.setGains(voices: v, ambience: a, master: ceiling)
+        core?.setSofter(softer)
+    }
+
+    /// Gently lowers the beds and music while a spoken word plays, then lets them back up.
+    func duckForSpeech(_ on: Bool) {
+        core?.setDuck(on ? 1 : 0)
     }
 
     // MARK: Playing
@@ -259,6 +257,22 @@ final class SoundEngine: NSObject {
     func setMusicBed(_ on: Bool) {
         setAmbience(.musicBed, on: on, level: 0.9)
     }
+
+    /// The MIDI notes (bass first) of the chord the background music is on right now, so a game
+    /// sound can land on a note that fits. Falls back to a C chord when audio is not running.
+    func currentChord() -> [Int] {
+        core?.currentChordMidi() ?? [36, 55, 60, 62, 64]
+    }
+
+    /// A note from the current background chord, in the octave at or above `base`. `index` picks the chord tone.
+    func chordNote(_ index: Int, base: Int = 60) -> Int {
+        let tones = Array(currentChord().dropFirst())
+        guard !tones.isEmpty else { return base }
+        let i = ((index % tones.count) + tones.count) % tones.count
+        let pc = ((tones[i] % 12) + 12) % 12
+        let bpc = ((base % 12) + 12) % 12
+        return base + ((pc - bpc) + 12) % 12
+    }
 }
 
 // MARK: - Musical helpers for game sounds
@@ -278,6 +292,24 @@ extension Music {
         var idx = 0
         for (k, p) in pentatonic.enumerated() where p <= pc { idx = k }
         return pentatonicStep(idx + steps, base: midi - pc)
+    }
+
+    /// The nearest C major pentatonic note to any MIDI note (ties go down), so anything can stay in key.
+    static func snapToPentatonic(_ midi: Int) -> Int {
+        var best = midi
+        var bestDist = Int.max
+        let pc = ((midi % 12) + 12) % 12
+        for p in pentatonic {
+            for o in -1...1 {
+                let cand = midi - pc + p + 12 * o
+                let d = abs(cand - midi)
+                if d < bestDist || (d == bestDist && cand < best) {
+                    best = cand
+                    bestDist = d
+                }
+            }
+        }
+        return best
     }
 }
 
@@ -308,18 +340,83 @@ final class SoundStreak {
 
 // MARK: - Speech for My Voice
 
-final class Speaker {
+final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
     static let shared = Speaker()
     private let synth = AVSpeechSynthesizer()
+    private var cachedVoice: AVSpeechSynthesisVoice?
+    private var cachedLanguage = ""
+
+    /// Calm, clear defaults used by `say`.
+    var rate: Float = 0.46
+    var pitch: Float = 1.08
+
+    override init() {
+        super.init()
+        synth.delegate = self
+    }
+
+    var isSpeaking: Bool { synth.isSpeaking }
 
     func say(_ text: String) {
+        speak(text, rate: rate, pitch: pitch)
+    }
+
+    /// Speaks with a specific rate (AVSpeechUtterance scale, about 0.3 slow ... 0.55 quick) and pitch.
+    func speak(_ text: String, rate: Float, pitch: Float) {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
         synth.stopSpeaking(at: .immediate)
-        let u = AVSpeechUtterance(string: text)
-        u.rate = 0.46
-        u.pitchMultiplier = 1.08
-        u.volume = 1
-        u.voice = AVSpeechSynthesisVoice(language: AVSpeechSynthesisVoice.currentLanguageCode())
+        let u = AVSpeechUtterance(string: clean)
+        u.rate = min(max(rate, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
+        u.pitchMultiplier = min(max(pitch, 0.5), 2)
+        // The caregiver's sound ceiling softens speech a little, but words always stay clear.
+        u.volume = min(1, max(0.75, SoundEngine.shared.ceiling + 0.25))
+        u.preUtteranceDelay = 0
+        u.postUtteranceDelay = 0.05
+        u.voice = bestVoice()
         synth.speak(u)
+    }
+
+    func stop() {
+        synth.stopSpeaking(at: .word)
+    }
+
+    /// The system voice for the current language, upgraded to its enhanced or premium edition
+    /// when that same voice has been downloaded (so it always sounds like the same person).
+    private func bestVoice() -> AVSpeechSynthesisVoice? {
+        let code = AVSpeechSynthesisVoice.currentLanguageCode()
+        if code == cachedLanguage, let v = cachedVoice { return v }
+        let base = AVSpeechSynthesisVoice(language: code)
+        var pick = base
+        if let base {
+            let siblings = AVSpeechSynthesisVoice.speechVoices().filter {
+                $0.language == base.language && $0.name == base.name
+            }
+            if let premium = siblings.first(where: { $0.quality == .premium }) {
+                pick = premium
+            } else if let enhanced = siblings.first(where: { $0.quality == .enhanced }) {
+                pick = enhanced
+            }
+        }
+        cachedLanguage = code
+        cachedVoice = pick
+        return pick
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+        DispatchQueue.main.async { SoundEngine.shared.duckForSpeech(true) }
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        DispatchQueue.main.async {
+            if !self.synth.isSpeaking { SoundEngine.shared.duckForSpeech(false) }
+        }
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        DispatchQueue.main.async {
+            if !self.synth.isSpeaking { SoundEngine.shared.duckForSpeech(false) }
+        }
     }
 }
 
@@ -336,5 +433,31 @@ enum Haptics {
         guard now - last > 0.06 else { return }
         last = now
         light.impactOccurred(intensity: 0.6)
+    }
+
+    /// A softer or firmer version of `tap` (intensity 0...1).
+    static func soft(_ intensity: CGFloat = 0.4) {
+        guard enabled else { return }
+        let now = CACurrentMediaTime()
+        guard now - last > 0.06 else { return }
+        last = now
+        light.impactOccurred(intensity: min(max(intensity, 0.1), 1))
+    }
+
+    /// Two gentle taps for a happy moment: kinder than the system "success" buzz.
+    static func success() {
+        guard enabled else { return }
+        last = CACurrentMediaTime()
+        light.impactOccurred(intensity: 0.55)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.11) {
+            guard Haptics.enabled else { return }
+            Haptics.light.impactOccurred(intensity: 0.35)
+        }
+    }
+
+    /// Wakes the haptic engine so the next tap is immediate.
+    static func prepare() {
+        guard enabled else { return }
+        light.prepare()
     }
 }

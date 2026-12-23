@@ -114,6 +114,8 @@ private struct FidgetDome {
     var col: Int
     var pressed: Bool
     var anim: CGFloat
+    var vel: CGFloat = 0             // spring velocity of the press animation
+    var squeeze: CGFloat = 0         // a quick flash and wobble right after a pop
 }
 
 private struct FidgetBand {
@@ -122,6 +124,7 @@ private struct FidgetBand {
     var disp: CGPoint = .zero
     var vel: CGPoint = .zero
     var held: Int? = nil
+    var buzz: CGFloat = 0            // visible string vibration after a pluck
 }
 
 private struct FidgetBall {
@@ -133,6 +136,7 @@ private struct FidgetBall {
     var lifted: Bool = false
     var liftTarget: CGPoint = .zero
     var squash: CGFloat = 0
+    var glow: CGFloat = 0            // brightens on a bounce or a grab
 }
 
 private struct FidgetTile {
@@ -193,7 +197,6 @@ private final class FidgetSim {
     private var popCols = 8
     private var popCell: CGFloat = 60
     private var popBoard: CGRect = .zero
-    private static let popHues: [Double] = [0.97, 0.06, 0.13, 0.33, 0.55, 0.76]
 
     // Wheel
     private var wheelCenter: CGPoint = .zero
@@ -204,6 +207,8 @@ private final class FidgetSim {
     private var wheelHeldVel: CGFloat = 0
     private var wheelSegment: Int = 0
     private var pointerKick: CGFloat = 0
+    private var wheelFlash: CGFloat = 0
+    private var wheelWin: Int = -1
     private static let wheelColors: [UInt32] = [0xFF5C7A, 0xFFC83D, 0x3EE6B5, 0x4FC3FF, 0xB07CFF, 0xFF9E7A, 0x9BEA4A, 0xE0409A]
 
     // Bands
@@ -218,6 +223,8 @@ private final class FidgetSim {
     private var floorY: CGFloat = 0
     private var nextLift = 0
     private var liftedOrder: [Int] = []
+    private let puffStreak = SoundStreak(window: 1.4)
+    private let strumStreak = SoundStreak(window: 1.0)
 
     // Patterns
     private var tiles: [FidgetTile] = []
@@ -248,6 +255,8 @@ private final class FidgetSim {
         wheelHeldVel = 0
         wheelSegment = 0
         pointerKick = 0
+        wheelFlash = 0
+        wheelWin = -1
         nextBand = 0
         nextLift = 0
         liftedOrder.removeAll()
@@ -377,15 +386,25 @@ private final class FidgetSim {
         }
     }
 
+    /// A rainbow down the board, one hue for each row.
+    private func popHue(_ row: Int) -> Double {
+        let rows: Double = Double(max(popRows, 1))
+        return 0.97 + Double(row) / rows * 0.8
+    }
+
     private func layoutPops() {
         let w = size.width
         let h = size.height
-        let margin: CGFloat = 40
+        let margin: CGFloat = max(16, min(w, h) * 0.06)
         let availW: CGFloat = max(w - margin * 2, 100)
         let availH: CGFloat = max(h - margin * 2, 100)
-        let rows = 6
-        let guess: CGFloat = availH / CGFloat(rows)
-        let cols = clamp(Int(availW / guess), 5, 10)
+        // Pick rows and columns from the shape of the canvas so the domes stay round and finger-sized.
+        let target: CGFloat = Device.isPhone ? 40 : 54
+        let aspect: CGFloat = availW / availH
+        let colGuess: CGFloat = (target * aspect).squareRoot()
+        let cols: Int = clamp(Int(colGuess.rounded()), 4, 10)
+        let rowGuess: CGFloat = target / CGFloat(cols)
+        let rows: Int = clamp(Int(rowGuess.rounded()), 4, 10)
         let cell: CGFloat = min(availW / CGFloat(cols), availH / CGFloat(rows))
         let boardW: CGFloat = cell * CGFloat(cols)
         let boardH: CGFloat = cell * CGFloat(rows)
@@ -534,9 +553,19 @@ private final class FidgetSim {
     }
 
     private func stepPops() {
+        // A springy press: the dome pushes past its rest point and settles, like real silicone.
+        let k: CGFloat = motion > 0 ? 0.25 : 0.5
+        let damp: CGFloat = motion > 0 ? 0.55 : 0.25
         for i in domes.indices {
             let target: CGFloat = domes[i].pressed ? 1 : 0
-            domes[i].anim += (target - domes[i].anim) * 0.3
+            let pull: CGFloat = (target - domes[i].anim) * k
+            domes[i].vel = domes[i].vel * damp + pull
+            domes[i].anim += domes[i].vel
+            if abs(domes[i].vel) < 0.0005 && abs(target - domes[i].anim) < 0.001 {
+                domes[i].anim = target
+                domes[i].vel = 0
+            }
+            domes[i].squeeze *= 0.88
         }
     }
 
@@ -554,20 +583,39 @@ private final class FidgetSim {
         }
         checkWheelTick()
         pointerKick *= 0.86
+        wheelFlash *= 0.965
     }
 
     /// The wheel comes to rest: the winning segment sings its note.
-    private func wheelSettled() {
+    /// The segment under the pointer at the top of the wheel.
+    private func segmentUnderPointer() -> Int {
         let seg: CGFloat = .pi * 2 / 8
-        let s = Int((wheelAngle / seg).rounded(.down))
-        let idx = ((s % 8) + 8) % 8
+        let rel: CGFloat = -CGFloat.pi / 2 - wheelAngle
+        let s = Int((rel / seg).rounded(.down))
+        return ((s % 8) + 8) % 8
+    }
+
+    /// The wheel comes to rest: the segment under the pointer lights up and sings a little phrase.
+    private func wheelSettled() {
+        let idx = segmentUnderPointer()
+        wheelWin = idx
+        wheelFlash = 1
         let midi = Music.pentatonicNote(CGFloat(idx) / 7, base: 72, octaves: 1)
         let pan = panFor(wheelCenter.x)
-        SoundEngine.shared.play(.kalimba, freq: Music.freq(midi), gain: 0.3, pan: pan)
-        SoundEngine.shared.playLater(0.1, .shimmer, freq: Music.freq(midi + 12), gain: 0.08, pan: -pan)
+        let engine = SoundEngine.shared
+        engine.play(.kalimba, freq: Music.freq(midi), gain: 0.3, pan: pan)
+        engine.playLater(0.11, .kalimba, freq: Music.freq(Music.pentatonicShift(midi, by: 2)), gain: 0.22, pan: pan + 0.2)
+        engine.playLater(0.22, .bell, freq: Music.freq(Music.pentatonicShift(midi, by: 4)), gain: 0.16, pan: pan - 0.2)
+        engine.playLater(0.3, .shimmer, freq: Music.freq(midi + 12), gain: 0.09, pan: -pan)
+        Haptics.tap()
         if rings.count < 16 {
             rings.append(FidgetRing(center: wheelCenter, age: 0, hue: 0.12, radius: wheelR * 0.25))
         }
+        let seg: CGFloat = .pi * 2 / 8
+        let mid: CGFloat = wheelAngle + (CGFloat(idx) + 0.5) * seg
+        let tip = CGPoint(x: wheelCenter.x + cos(mid) * wheelR * 0.8, y: wheelCenter.y + sin(mid) * wheelR * 0.8)
+        let hue: Double = Double(idx) / 8
+        burst(at: tip, hue: hue, count: 14, speed: 220)
     }
 
     private func checkWheelTick() {
@@ -588,6 +636,8 @@ private final class FidgetSim {
                 if fast < 0.3 {
                     SoundEngine.shared.play(.tok, freq: Music.freq(midi - 12), gain: 0.12, pan: 0)
                 }
+                // Each clack is felt too; very fast spins would only buzz, so they stay quiet in the hand.
+                if fast < 0.6 { Haptics.tap() }
             }
             if fast > 0.5 && throttle.allow("wheel.whirr", gap: 0.5) {
                 SoundEngine.shared.play(.whoosh, freq: Float(300 + 400 * fast), gain: Float(0.03 + 0.05 * fast),
@@ -600,6 +650,8 @@ private final class FidgetSim {
         let k: CGFloat = 280
         let damping: CGFloat = motion > 0 ? 3.2 : 33.5
         for i in bands.indices {
+            bands[i].buzz *= 0.93
+            if bands[i].buzz < 0.05 { bands[i].buzz = 0 }
             if bands[i].held != nil {
                 bands[i].vel = .zero
                 continue
@@ -624,6 +676,7 @@ private final class FidgetSim {
         let gravity: CGFloat = 1500
         for i in balls.indices {
             balls[i].squash *= 0.85
+            balls[i].glow *= 0.94
             if balls[i].held != nil { continue }
             let r = balls[i].r
             if balls[i].lifted {
@@ -738,7 +791,9 @@ private final class FidgetSim {
     private func thump(_ i: Int, speed: CGFloat) {
         guard balls.indices.contains(i) else { return }
         balls[i].squash = max(balls[i].squash, min(1, speed / 900))
+        balls[i].glow = max(balls[i].glow, min(1, speed / 1200))
         guard throttle.allow("ball.\(i)", gap: 0.09), throttle.allow("ball.any", gap: 0.03) else { return }
+        if speed > 350 { Haptics.tap() }
         let r = balls[i].r
         let t: CGFloat = clamp(1 - (r - 30) / 40, 0, 1)
         let midi = Music.pentatonicNote(t, base: 48, octaves: 2)
@@ -846,6 +901,7 @@ private final class FidgetSim {
 
     private func toggleDome(_ i: Int) {
         domes[i].pressed.toggle()
+        domes[i].squeeze = 1
         let d = domes[i]
         let denom: CGFloat = CGFloat(max(popRows - 1, 1))
         let t: CGFloat = CGFloat(popRows - 1 - d.row) / denom
@@ -880,11 +936,11 @@ private final class FidgetSim {
             }
             boardDone = allSame
         }
-        let hue = FidgetSim.popHues[d.row % FidgetSim.popHues.count]
+        let hue = popHue(d.row)
         if rings.count < 16 {
             rings.append(FidgetRing(center: d.center, age: 0, hue: hue, radius: d.radius * 0.8))
         }
-        burst(at: d.center, hue: hue, count: d.pressed ? 5 : 3, speed: 120)
+        burst(at: d.center, hue: hue, count: d.pressed ? 6 : 3, speed: popCell * 2.2)
     }
 
     // Wheel
@@ -978,10 +1034,16 @@ private final class FidgetSim {
         if throttle.allow("band.grab", gap: 0.05) {
             SoundEngine.shared.play(.click, freq: Music.freq(FidgetSim.bandMidis[best] - 12), gain: 0.18, pan: panFor(e.point.x))
         }
+        Haptics.tap()
     }
 
     private func bandsMoved(_ e: TouchEvent, _ f: inout FidgetFinger) {
         let i = f.band
+        if i < 0 {
+            // A finger that is not holding a band strums across them like a harp.
+            strumBands(from: f.last, to: e.point)
+            return
+        }
         guard bands.indices.contains(i), bands[i].held == e.id else { return }
         let mid = bands[i].a.lerp(to: bands[i].b, 0.5)
         bands[i].disp = clampDisp(i, e.point - mid)
@@ -993,6 +1055,37 @@ private final class FidgetSim {
             SoundEngine.shared.play(.click, freq: Music.freq(m), gain: 0.07 + 0.02 * Float(lvl), pan: panFor(e.point.x))
         }
         f.level = lvl
+    }
+
+    private func strumBands(from: CGPoint, to: CGPoint) {
+        let travel: CGFloat = from.distance(to: to)
+        guard travel > 0.5 else { return }
+        for i in bands.indices where bands[i].held == nil {
+            let lineY: CGFloat = bands[i].a.y + bands[i].disp.y
+            let before: CGFloat = from.y - lineY
+            let after: CGFloat = to.y - lineY
+            if before * after >= 0 { continue }
+            let x: CGFloat = (from.x + to.x) * 0.5
+            if x <= bands[i].a.x || x >= bands[i].b.x { continue }
+            guard throttle.allow("band.strum.\(i)", gap: 0.07) else { continue }
+            let dir: CGFloat = after > 0 ? 1 : -1
+            let kick: CGFloat = clamp(travel * 40, 260, 900)
+            if motion > 0 {
+                bands[i].vel.y += dir * kick
+                bands[i].buzz = max(bands[i].buzz, bandMax * 0.08)
+            }
+            // Where the finger crosses picks the note; a run of strums climbs gently.
+            let u: CGFloat = (x - bands[i].a.x) / max(bands[i].b.x - bands[i].a.x, 1)
+            let st: Int = strumStreak.hit()
+            let lift: Int = Int(u * 2.99) + min(st / 4, 2)
+            let midi = Music.pentatonicShift(FidgetSim.bandMidis[i], by: lift)
+            let pan = panFor(x)
+            SoundEngine.shared.play(.twang, freq: Music.freq(midi), gain: 0.3, pan: pan, param: 0.12)
+            SoundEngine.shared.play(.harp, freq: Music.freq(midi + 12), gain: 0.08, pan: pan)
+            Haptics.tap()
+            let hue = FidgetSim.bandHues[i]
+            burst(at: CGPoint(x: x, y: lineY), hue: hue, count: 5, speed: 140)
+        }
     }
 
     private func bandsEnded(_ e: TouchEvent, _ f: FidgetFinger) {
@@ -1014,6 +1107,8 @@ private final class FidgetSim {
             SoundEngine.shared.play(.thump, freq: Music.freq(midi - 24), gain: Float(0.1 + 0.15 * stretch), pan: pan)
             SoundEngine.shared.playLater(0.05, .sparkle, freq: Music.freq(midi + 12), gain: 0.06, pan: -pan)
         }
+        if motion > 0 { bands[i].buzz = bandMax * 0.14 * stretch }
+        Haptics.tap()
         let hue = FidgetSim.bandHues[i]
         let mid = bands[i].a.lerp(to: bands[i].b, 0.5)
         let peak = CGPoint(x: mid.x + bands[i].disp.x, y: mid.y + bands[i].disp.y)
@@ -1036,6 +1131,7 @@ private final class FidgetSim {
                 }
                 balls[i].held = e.id
                 balls[i].vel = .zero
+                balls[i].glow = 1
                 f.ball = i
                 f.grabOffset = b.pos - e.point
                 if throttle.allow("ball.grab", gap: 0.05) {
@@ -1053,6 +1149,35 @@ private final class FidgetSim {
             }
             i -= 1
         }
+        puff(at: e.point)
+    }
+
+    /// Touching empty space sends out a soft puff of air that nudges nearby balls away.
+    private func puff(at p: CGPoint) {
+        let reach: CGFloat = min(size.width, size.height) * 0.38
+        var moved = 0
+        if motion > 0 {
+            for k in balls.indices where balls[k].held == nil && !balls[k].lifted {
+                let off = balls[k].pos - p
+                let d: CGFloat = off.length
+                if d < reach && d > 0.5 {
+                    let fall: CGFloat = 1 - d / reach
+                    let dir = off * (1 / d)
+                    let push: CGFloat = 1100 * fall
+                    balls[k].vel = balls[k].vel + CGPoint(x: dir.x * push, y: dir.y * push - 260 * fall)
+                    moved += 1
+                }
+            }
+        }
+        if rings.count < 16 {
+            rings.append(FidgetRing(center: p, age: 0, hue: 0.55, radius: 12))
+        }
+        guard throttle.allow("ball.puff", gap: 0.08) else { return }
+        let st: Int = puffStreak.hit()
+        let pan = panFor(p.x)
+        SoundEngine.shared.play(.whoosh, freq: 520, gain: moved > 0 ? 0.14 : 0.07, pan: pan, param: 0.35)
+        SoundEngine.shared.comboNote(st, base: 72, span: 8, kind: .plink, gain: 0.14, pan: pan)
+        burst(at: p, hue: 0.55, count: 4, speed: 120)
     }
 
     private func ballsMoved(_ e: TouchEvent, _ f: inout FidgetFinger) {
@@ -1140,6 +1265,7 @@ private final class FidgetSim {
             let gains: [Float] = [0.5, 0.4, 0.24, 0.4, 0.34]
             let k = ((tiles[i].pattern - 1) % kinds.count + kinds.count) % kinds.count
             SoundEngine.shared.play(kinds[k], freq: Music.freq(midi), gain: gains[k], pan: panFor(center.x))
+            Haptics.tap()
         }
         // Every tile showing the same pattern: a small cheer.
         if let first = tiles.first {
@@ -1162,10 +1288,13 @@ private final class FidgetSim {
     // Juice
 
     private func burst(at p: CGPoint, hue: Double, count: Int, speed: CGFloat) {
-        for _ in 0..<count {
+        // Reduce Motion keeps the sparkle but with fewer, slower bits.
+        let n: Int = motion > 0 ? count : max(1, count / 3)
+        let sp0: CGFloat = motion > 0 ? speed : speed * 0.4
+        for _ in 0..<n {
             if sparks.count >= 180 { return }
             let a: CGFloat = rand(0, .pi * 2)
-            let sp: CGFloat = rand(speed * 0.4, speed)
+            let sp: CGFloat = rand(sp0 * 0.4, sp0)
             let v = CGPoint(x: cos(a) * sp, y: sin(a) * sp)
             sparks.append(FidgetSpark(pos: p, vel: v, life: 0.7, maxLife: 0.7,
                                       hue: hue + Double(rand(-0.05, 0.05)), size: rand(3, 6)))
@@ -1202,11 +1331,21 @@ private final class FidgetSim {
 
     private func bgColors() -> [Color] {
         switch mode {
-        case .pops: return [Color(hex: 0x2A0E4A), Color(hex: 0x5B1A6E), Color(hex: 0x8E2A6E)]
-        case .wheel: return [Color(hex: 0x0B2A4A), Color(hex: 0x0F4C6B), Color(hex: 0x167A7A)]
-        case .bands: return [Color(hex: 0x1E0B45), Color(hex: 0x40177A), Color(hex: 0x6A1F8A)]
-        case .balls: return [Color(hex: 0x2B0F33), Color(hex: 0x5A1840), Color(hex: 0x8A2A3A)]
-        case .patterns: return [Color(hex: 0x0B1E4A), Color(hex: 0x1A3A8A), Color(hex: 0x2E5BD0)]
+        case .pops: return [Color(hex: 0x3A0E6A), Color(hex: 0x7A1A8E), Color(hex: 0xC0306E)]
+        case .wheel: return [Color(hex: 0x062C5A), Color(hex: 0x0A5C8A), Color(hex: 0x10A39A)]
+        case .bands: return [Color(hex: 0x24095A), Color(hex: 0x4E1595), Color(hex: 0x8A22A8)]
+        case .balls: return [Color(hex: 0x2E0A40), Color(hex: 0x6A1658), Color(hex: 0xB0304A)]
+        case .patterns: return [Color(hex: 0x081A56), Color(hex: 0x1A3FA0), Color(hex: 0x2E7BE8)]
+        }
+    }
+
+    private func auraColors() -> [Color] {
+        switch mode {
+        case .pops: return [Color(hex: 0xFF5BC8), Color(hex: 0xFFC83D)]
+        case .wheel: return [Color(hex: 0x3EE6B5), Color(hex: 0x4FC3FF)]
+        case .bands: return [Color(hex: 0xB07CFF), Color(hex: 0xFF5BC8)]
+        case .balls: return [Color(hex: 0xFF8A3D), Color(hex: 0xFF4D6D)]
+        case .patterns: return [Color(hex: 0x2EC4F1), Color(hex: 0xA65BFF)]
         }
     }
 
@@ -1217,29 +1356,57 @@ private final class FidgetSim {
         gc.fill(Path(rect), with: .linearGradient(Gradient(colors: bgColors()),
                                                   startPoint: CGPoint(x: 0, y: 0),
                                                   endPoint: CGPoint(x: w, y: h)))
-        let spot = CGPoint(x: w * 0.3, y: h * 0.2)
-        gc.fill(Path(rect), with: .radialGradient(Gradient(colors: [Color.white.opacity(0.14), Color.white.opacity(0)]),
-                                                  center: spot, startRadius: 0, endRadius: max(w, h) * 0.6))
+        // Two slow pools of coloured light drift behind everything.
+        let aura = auraColors()
+        let big: CGFloat = max(w, h)
+        let ax1: CGFloat = w * (0.3 + 0.12 * sin(animT * 0.11))
+        let ay1: CGFloat = h * (0.25 + 0.1 * cos(animT * 0.09))
+        let ax2: CGFloat = w * (0.72 + 0.1 * cos(animT * 0.08))
+        let ay2: CGFloat = h * (0.75 + 0.08 * sin(animT * 0.13))
+        var pools = gc
+        pools.blendMode = .screen
+        pools.fill(Path(rect), with: .radialGradient(Gradient(colors: [aura[0].opacity(0.4), aura[0].opacity(0)]),
+                                                     center: CGPoint(x: ax1, y: ay1), startRadius: 0, endRadius: big * 0.55))
+        pools.fill(Path(rect), with: .radialGradient(Gradient(colors: [aura[1].opacity(0.3), aura[1].opacity(0)]),
+                                                     center: CGPoint(x: ax2, y: ay2), startRadius: 0, endRadius: big * 0.5))
+        // A soft vignette for depth.
+        gc.fill(Path(rect), with: .radialGradient(Gradient(colors: [Color.black.opacity(0), Color.black.opacity(0.32)]),
+                                                  center: CGPoint(x: w * 0.5, y: h * 0.5),
+                                                  startRadius: min(w, h) * 0.45, endRadius: big * 0.8))
         var motes = gc
         motes.blendMode = .plusLighter
-        for i in 0..<16 {
+        var dots = Path()
+        var twinkles = Path()
+        for i in 0..<18 {
             let bx: CGFloat = FidgetSim.hash(i, 1) * w
             let x: CGFloat = bx + sin(animT * 0.3 + CGFloat(i)) * 36
             let speed: CGFloat = 6 + FidgetSim.hash(i, 2) * 8
             let y: CGFloat = FidgetSim.wrap(FidgetSim.hash(i, 3) * h - animT * speed, h)
             let r: CGFloat = 1.5 + FidgetSim.hash(i, 4) * 2.5
-            let tw: CGFloat = 0.5 + 0.5 * sin(animT * 1.2 + CGFloat(i) * 1.7)
-            let op: Double = Double(0.1 + 0.22 * tw)
-            motes.fill(Shapes.circle(CGPoint(x: x, y: y), r), with: .color(Color.white.opacity(op)))
+            dots.addPath(Shapes.circle(CGPoint(x: x, y: y), r))
+            let tw: CGFloat = sin(animT * 1.2 + CGFloat(i) * 1.7)
+            if tw > 0.6 {
+                twinkles.addPath(Shapes.sparkle(center: CGPoint(x: x, y: y), size: r * 3 * tw, rotation: animT * 0.4))
+            }
         }
+        motes.fill(dots, with: .color(Color.white.opacity(0.2)))
+        motes.fill(twinkles, with: .color(Color.white.opacity(0.35)))
     }
 
     private func drawJuice(_ gc: inout GraphicsContext) {
-        for r in rings {
-            let rad: CGFloat = r.radius + r.age * 50
-            let op: Double = Double((1 - r.age) * 0.75)
-            let lw: CGFloat = 1.5 + (1 - r.age) * 4
-            gc.stroke(Shapes.circle(r.center, rad), with: .color(Color.hue(r.hue, s: 0.4, b: 1, opacity: op)), lineWidth: lw)
+        if !rings.isEmpty {
+            var lit = gc
+            lit.blendMode = .plusLighter
+            for r in rings {
+                let inv: CGFloat = 1 - r.age
+                let ease: CGFloat = 1 - inv * inv
+                let rad: CGFloat = r.radius + ease * max(50, r.radius * 1.1)
+                let op: Double = Double(inv * 0.75)
+                let lw: CGFloat = 1.5 + inv * 5
+                let col = Color.hue(r.hue, s: 0.55, b: 1, opacity: op)
+                lit.stroke(Shapes.circle(r.center, rad), with: .color(col), lineWidth: lw)
+                lit.stroke(Shapes.circle(r.center, rad * 0.72), with: .color(Color.white.opacity(op * 0.35)), lineWidth: lw * 0.5)
+            }
         }
         guard !sparks.isEmpty else { return }
         var glow = gc
@@ -1263,29 +1430,62 @@ private final class FidgetSim {
 
     private func drawPops(_ gc: inout GraphicsContext) {
         guard !domes.isEmpty else { return }
-        let pad: CGFloat = popCell * 0.18
+        let pad: CGFloat = popCell * 0.2
         let board = popBoard.insetBy(dx: -pad, dy: -pad)
-        let boardPath = Path(roundedRect: board, cornerRadius: popCell * 0.45)
-        var shadow = gc
-        shadow.drawLayer { l in
-            l.addFilter(.blur(radius: 22))
-            l.fill(boardPath.applying(CGAffineTransform(translationX: 0, y: 14)), with: .color(Color.black.opacity(0.45)))
+        let corner: CGFloat = popCell * 0.5
+        let boardPath = Path(roundedRect: board, cornerRadius: corner)
+        // Soft drop shadow under the silicone tray.
+        let shadowPath = boardPath.applying(CGAffineTransform(translationX: 0, y: popCell * 0.2))
+        gc.drawLayer { l in
+            l.addFilter(.blur(radius: popCell * 0.3))
+            l.fill(shadowPath, with: .color(Color.black.opacity(0.5)))
         }
+        // A breathing rainbow halo around the tray (cheap strokes, no blur).
+        let breathe: CGFloat = 0.5 + 0.5 * sin(animT * 0.9)
+        var halo = gc
+        halo.blendMode = .plusLighter
+        let haloHue: Double = popHue(0) + Double(animT) * 0.015
+        let haloOp: Double = 0.06 + 0.05 * Double(breathe)
+        halo.stroke(boardPath, with: .color(Color.hue(haloHue, s: 0.7, b: 1, opacity: haloOp)), lineWidth: popCell * 0.6)
+        halo.stroke(boardPath, with: .color(Color.hue(haloHue + 0.1, s: 0.6, b: 1, opacity: haloOp * 1.4)), lineWidth: popCell * 0.3)
+
         var tray = gc
         tray.clip(to: boardPath)
         for r in 0..<popRows {
-            let hue = FidgetSim.popHues[r % FidgetSim.popHues.count]
+            let hue = popHue(r)
             var y0: CGFloat = popBoard.minY + popCell * CGFloat(r)
             var hgt: CGFloat = popCell
             if r == 0 { y0 -= pad; hgt += pad }
             if r == popRows - 1 { hgt += pad }
-            let band = CGRect(x: board.minX, y: y0, width: board.width, height: hgt)
-            tray.fill(Path(band), with: .color(Color.hue(hue, s: 0.62, b: 0.98)))
+            let band = CGRect(x: board.minX, y: y0, width: board.width, height: hgt + 0.5)
+            let top = Color.hue(hue, s: 0.58, b: 1)
+            let bottom = Color.hue(hue + 0.03, s: 0.78, b: 0.92)
+            tray.fill(Path(band), with: .linearGradient(Gradient(colors: [top, bottom]),
+                                                        startPoint: CGPoint(x: 0, y: band.minY),
+                                                        endPoint: CGPoint(x: 0, y: band.maxY)))
         }
-        tray.fill(boardPath, with: .linearGradient(Gradient(colors: [Color.white.opacity(0.22), Color.white.opacity(0), Color.black.opacity(0.12)]),
+        let sheen = Gradient(colors: [Color.white.opacity(0.3), Color.white.opacity(0), Color.black.opacity(0.18)])
+        tray.fill(boardPath, with: .linearGradient(sheen,
                                                    startPoint: CGPoint(x: board.minX, y: board.minY),
                                                    endPoint: CGPoint(x: board.maxX, y: board.maxY)))
-        gc.stroke(boardPath, with: .color(Color.white.opacity(0.45)), lineWidth: 2)
+        // A slow sweep of light glides across the silicone, even when nobody is touching.
+        if motion > 0 {
+            let span: CGFloat = board.width * 2.4
+            let sx: CGFloat = board.minX - board.width * 0.7 + FidgetSim.wrap(animT * board.width * 0.1, span)
+            let sweepStops: [Gradient.Stop] = [
+                Gradient.Stop(color: Color.white.opacity(0), location: 0),
+                Gradient.Stop(color: Color.white.opacity(0.16), location: 0.5),
+                Gradient.Stop(color: Color.white.opacity(0), location: 1),
+            ]
+            var sweep = tray
+            sweep.blendMode = .plusLighter
+            sweep.fill(boardPath, with: .linearGradient(Gradient(stops: sweepStops),
+                                                        startPoint: CGPoint(x: sx, y: board.minY),
+                                                        endPoint: CGPoint(x: sx + popCell * 2.2, y: board.maxY)))
+        }
+        gc.stroke(boardPath, with: .color(Color.white.opacity(0.55)), lineWidth: 2)
+        let innerRim = Path(roundedRect: board.insetBy(dx: 3, dy: 3), cornerRadius: max(corner - 3, 1))
+        gc.stroke(innerRim, with: .color(Color.black.opacity(0.12)), lineWidth: 2)
         for d in domes {
             drawDome(&gc, d)
         }
@@ -1294,40 +1494,86 @@ private final class FidgetSim {
     private func drawDome(_ gc: inout GraphicsContext, _ d: FidgetDome) {
         let c = d.center
         let r = d.radius
-        let hue = FidgetSim.popHues[d.row % FidgetSim.popHues.count]
+        let hue = popHue(d.row)
         let a: CGFloat = clamp(d.anim, 0, 1)
-        // Socket
-        gc.fill(Shapes.circle(c, r * 1.08), with: .color(Color.hue(hue, s: 0.75, b: 0.62)))
-        // Popped-out dome: lit from top-left
+        let over: CGFloat = d.anim - a
+        let bulge: CGFloat = max(0, -over)     // springing back out past flat
+        let deep: CGFloat = max(0, over)       // pushed in past its rest
+
+        // Socket: a soft recess in the silicone.
+        let socketR: CGFloat = r * 1.12
+        let socketGrad = Gradient(colors: [Color.hue(hue, s: 0.9, b: 0.42), Color.hue(hue, s: 0.72, b: 0.82)])
+        let socketLight = CGPoint(x: c.x - r * 0.25, y: c.y - r * 0.3)
+        gc.fill(Shapes.circle(c, socketR), with: .radialGradient(socketGrad, center: socketLight,
+                                                                 startRadius: r * 0.2, endRadius: socketR * 1.15))
+        var socketRim = Path()
+        socketRim.addArc(center: c, radius: socketR - 1, startAngle: .degrees(5), endAngle: .degrees(95), clockwise: false)
+        gc.stroke(socketRim, with: .color(Color.white.opacity(0.35)), style: StrokeStyle(lineWidth: max(1, r * 0.06), lineCap: .round))
+
+        // Raised dome, lit from the top left.
         if a < 0.99 {
             var g = gc
             g.opacity = Double(1 - a)
-            let shadowC = CGPoint(x: c.x + r * 0.08, y: c.y + r * 0.12)
-            g.fill(Shapes.circle(shadowC, r), with: .color(Color.black.opacity(0.22)))
-            let light = CGPoint(x: c.x - r * 0.35, y: c.y - r * 0.4)
-            let grad = Gradient(colors: [Color.hue(hue, s: 0.3, b: 1), Color.hue(hue, s: 0.8, b: 0.98), Color.hue(hue, s: 0.92, b: 0.68)])
-            g.fill(Shapes.circle(c, r), with: .radialGradient(grad, center: light, startRadius: 0, endRadius: r * 1.6))
-            let hl = CGRect(x: c.x - r * 0.55, y: c.y - r * 0.62, width: r * 0.55, height: r * 0.34)
-            g.fill(Path(ellipseIn: hl), with: .color(Color.white.opacity(0.6)))
+            let rr: CGFloat = r * (1 - 0.16 * a + 0.8 * bulge)
+            let shadowC = CGPoint(x: c.x + rr * 0.1, y: c.y + rr * 0.16)
+            g.fill(Shapes.circle(shadowC, rr * 1.02), with: .color(Color.black.opacity(0.28)))
+            let light = CGPoint(x: c.x - rr * 0.38, y: c.y - rr * 0.42)
+            let stops: [Gradient.Stop] = [
+                Gradient.Stop(color: Color.hue(hue, s: 0.16, b: 1), location: 0),
+                Gradient.Stop(color: Color.hue(hue, s: 0.75, b: 1), location: 0.35),
+                Gradient.Stop(color: Color.hue(hue, s: 0.95, b: 0.76), location: 0.82),
+                Gradient.Stop(color: Color.hue(hue, s: 1, b: 0.55), location: 1),
+            ]
+            g.fill(Shapes.circle(c, rr), with: .radialGradient(Gradient(stops: stops), center: light,
+                                                               startRadius: 0, endRadius: rr * 1.55))
+            var bounce = Path()
+            bounce.addArc(center: c, radius: rr * 0.82, startAngle: .degrees(30), endAngle: .degrees(150), clockwise: false)
+            g.stroke(bounce, with: .color(Color.hue(hue + 0.08, s: 0.5, b: 1, opacity: 0.35)),
+                     style: StrokeStyle(lineWidth: rr * 0.08, lineCap: .round))
+            let hl = CGRect(x: c.x - rr * 0.58, y: c.y - rr * 0.66, width: rr * 0.6, height: rr * 0.36)
+            let hlGrad = Gradient(colors: [Color.white.opacity(0.88), Color.white.opacity(0.05)])
+            g.fill(Path(ellipseIn: hl), with: .linearGradient(hlGrad, startPoint: CGPoint(x: hl.midX, y: hl.minY),
+                                                              endPoint: CGPoint(x: hl.midX, y: hl.maxY)))
+            g.fill(Shapes.circle(CGPoint(x: c.x - rr * 0.12, y: c.y - rr * 0.5), rr * 0.06), with: .color(Color.white.opacity(0.9)))
         }
-        // Pressed-in dome: inverted shading
+        // Pressed-in dome: a cup that catches light on its lower right.
         if a > 0.01 {
             var g = gc
             g.opacity = Double(a)
-            let ri: CGFloat = r * 0.92
-            let light = CGPoint(x: c.x + r * 0.3, y: c.y + r * 0.35)
-            let grad = Gradient(colors: [Color.hue(hue, s: 0.45, b: 0.98), Color.hue(hue, s: 0.85, b: 0.78), Color.hue(hue, s: 0.95, b: 0.5)])
+            let ri: CGFloat = r * 0.9
+            let light = CGPoint(x: c.x + ri * 0.32, y: c.y + ri * 0.38)
+            let grad = Gradient(colors: [Color.hue(hue, s: 0.4, b: 1), Color.hue(hue, s: 0.85, b: 0.8), Color.hue(hue, s: 1, b: 0.45)])
             g.fill(Shapes.circle(c, ri), with: .radialGradient(grad, center: light, startRadius: 0, endRadius: ri * 1.7))
             var crescent = Path()
-            crescent.addArc(center: c, radius: ri * 0.86, startAngle: .degrees(180), endAngle: .degrees(290), clockwise: false)
-            g.stroke(crescent, with: .color(Color.black.opacity(0.28)), style: StrokeStyle(lineWidth: ri * 0.16, lineCap: .round))
+            crescent.addArc(center: c, radius: ri * 0.84, startAngle: .degrees(170), endAngle: .degrees(300), clockwise: false)
+            let shade: Double = min(0.6, 0.32 + Double(deep) * 1.5)
+            g.stroke(crescent, with: .color(Color.black.opacity(shade)), style: StrokeStyle(lineWidth: ri * 0.2, lineCap: .round))
             var rim = Path()
-            rim.addArc(center: c, radius: ri * 0.9, startAngle: .degrees(10), endAngle: .degrees(100), clockwise: false)
-            g.stroke(rim, with: .color(Color.white.opacity(0.4)), style: StrokeStyle(lineWidth: ri * 0.08, lineCap: .round))
+            rim.addArc(center: c, radius: ri * 0.88, startAngle: .degrees(15), endAngle: .degrees(105), clockwise: false)
+            g.stroke(rim, with: .color(Color.white.opacity(0.5)), style: StrokeStyle(lineWidth: ri * 0.08, lineCap: .round))
+            g.fill(Shapes.circle(CGPoint(x: c.x + ri * 0.3, y: c.y + ri * 0.32), ri * 0.1), with: .color(Color.white.opacity(0.35)))
+        }
+        // A bright little flash right after the pop.
+        if d.squeeze > 0.03 {
+            var lit = gc
+            lit.blendMode = .plusLighter
+            let k: CGFloat = d.squeeze
+            let flashR: CGFloat = r * (1 + 0.4 * (1 - k))
+            let flash = Gradient(colors: [Color.white.opacity(0.5 * Double(k)), Color.hue(hue, s: 0.6, b: 1, opacity: 0.3 * Double(k)),
+                                          Color.hue(hue, s: 0.6, b: 1, opacity: 0)])
+            lit.fill(Shapes.circle(c, flashR), with: .radialGradient(flash, center: c, startRadius: 0, endRadius: flashR))
         }
     }
 
     // Wheel
+
+    private func wedge(_ c: CGPoint, _ radius: CGFloat, _ a0: CGFloat, _ span: CGFloat) -> Path {
+        var p = Path()
+        p.move(to: c)
+        p.addArc(center: c, radius: radius, startAngle: .radians(Double(a0)), endAngle: .radians(Double(a0 + span)), clockwise: false)
+        p.closeSubpath()
+        return p
+    }
 
     private func drawWheel(_ gc: inout GraphicsContext) {
         let c = wheelCenter
@@ -1337,66 +1583,118 @@ private final class FidgetSim {
         let liveVel: CGFloat = wheelHeldBy != nil ? wheelHeldVel : wheelVel
         let speed: CGFloat = min(abs(liveVel) / 18, 1)
 
-        var shadow = gc
-        shadow.drawLayer { l in
-            l.addFilter(.blur(radius: 26))
-            l.fill(Shapes.circle(CGPoint(x: c.x, y: c.y + R * 0.1), rimR), with: .color(Color.black.opacity(0.45)))
+        let shadowDisc = Shapes.circle(CGPoint(x: c.x, y: c.y + R * 0.1), rimR)
+        gc.drawLayer { l in
+            l.addFilter(.blur(radius: R * 0.12))
+            l.fill(shadowDisc, with: .color(Color.black.opacity(0.5)))
         }
-        let rimGrad = Gradient(colors: [Color(hex: 0xFFE38A), Color(hex: 0xFF8A3D), Color(hex: 0xE0409A)])
+        // A warm aura that breathes when idle and blazes when spinning.
+        let breathe: CGFloat = 0.5 + 0.5 * sin(animT * 1.1)
+        let auraOp: Double = min(0.7, 0.16 + 0.12 * Double(breathe) + 0.4 * Double(speed))
+        let auraGrad = Gradient(colors: [Color(hex: 0xFFD23F).opacity(auraOp), Color(hex: 0xFF5BC8).opacity(auraOp * 0.4),
+                                         Color(hex: 0xFF5BC8).opacity(0)])
+        var aura = gc
+        aura.blendMode = .plusLighter
+        aura.fill(Shapes.circle(c, rimR * 1.5), with: .radialGradient(auraGrad, center: c, startRadius: rimR * 0.92, endRadius: rimR * 1.5))
+
+        let rimGrad = Gradient(colors: [Color(hex: 0xFFF0A0), Color(hex: 0xFF8A3D), Color(hex: 0xE0409A), Color(hex: 0x8A3DFF)])
         gc.fill(Shapes.circle(c, rimR), with: .linearGradient(rimGrad,
                                                               startPoint: CGPoint(x: c.x - rimR, y: c.y - rimR),
                                                               endPoint: CGPoint(x: c.x + rimR, y: c.y + rimR)))
-        if speed > 0.05 {
-            var glow = gc
-            glow.blendMode = .plusLighter
-            let op: Double = Double(speed * 0.7)
-            glow.drawLayer { l in
-                l.addFilter(.blur(radius: 18))
-                l.stroke(Shapes.circle(c, rimR), with: .color(Color(hex: 0xFFD23F).opacity(op)), lineWidth: R * 0.12)
-            }
+        gc.stroke(Shapes.circle(c, rimR - 1.5), with: .color(Color.white.opacity(0.5)), lineWidth: 2)
+
+        var wedges: [Path] = []
+        wedges.reserveCapacity(8)
+        for k in 0..<8 {
+            wedges.append(wedge(c, R, wheelAngle + CGFloat(k) * seg, seg))
         }
         for k in 0..<8 {
-            let a0: CGFloat = wheelAngle + CGFloat(k) * seg
-            var p = Path()
-            p.move(to: c)
-            p.addArc(center: c, radius: R, startAngle: .radians(Double(a0)), endAngle: .radians(Double(a0 + seg)), clockwise: false)
-            p.closeSubpath()
             let col = Color(hex: FidgetSim.wheelColors[k])
             let stops: [Gradient.Stop] = [
-                Gradient.Stop(color: Color.white.opacity(0.75), location: 0),
-                Gradient.Stop(color: col, location: 0.42),
+                Gradient.Stop(color: Color.white.opacity(0.8), location: 0),
+                Gradient.Stop(color: col, location: 0.38),
                 Gradient.Stop(color: col, location: 1),
             ]
-            gc.fill(p, with: .radialGradient(Gradient(stops: stops), center: c, startRadius: 0, endRadius: R))
-            let mid: CGFloat = a0 + seg * 0.5
-            let dp = CGPoint(x: c.x + cos(mid) * R * 0.7, y: c.y + sin(mid) * R * 0.7)
-            gc.fill(Shapes.circle(dp, R * 0.075), with: .color(Color.white.opacity(0.5)))
-            let dp2 = CGPoint(x: c.x + cos(mid) * R * 0.47, y: c.y + sin(mid) * R * 0.47)
-            gc.fill(Shapes.circle(dp2, R * 0.04), with: .color(Color.white.opacity(0.4)))
+            gc.fill(wedges[k], with: .radialGradient(Gradient(stops: stops), center: c, startRadius: 0, endRadius: R))
         }
+        // Motion blur: trailing copies of the colours smear behind the spin.
+        let dir: CGFloat = liveVel >= 0 ? 1 : -1
+        if speed > 0.12 {
+            var smear = gc
+            smear.clip(to: Shapes.circle(c, R))
+            for gk in 1...3 {
+                let off: CGFloat = -dir * CGFloat(gk) * seg * 0.17 * speed
+                let op: Double = Double(speed) * 0.45 / Double(gk)
+                for k in 0..<8 {
+                    let p = wedge(c, R, wheelAngle + CGFloat(k) * seg + off, seg)
+                    smear.fill(p, with: .color(Color(hex: FidgetSim.wheelColors[k]).opacity(op)))
+                }
+            }
+        }
+        // Darker edge for a rounded, glossy look.
+        let edgeGrad = Gradient(colors: [Color.black.opacity(0), Color.black.opacity(0.2)])
+        gc.fill(Shapes.circle(c, R), with: .radialGradient(edgeGrad, center: c, startRadius: R * 0.7, endRadius: R))
+        // Dots and separators fade into the blur as the wheel speeds up.
+        let crisp: Double = Double(1 - 0.75 * speed)
+        var dots = Path()
+        var dots2 = Path()
         var sep = Path()
         for k in 0..<8 {
-            let a: CGFloat = wheelAngle + CGFloat(k) * seg
+            let a0: CGFloat = wheelAngle + CGFloat(k) * seg
+            let mid: CGFloat = a0 + seg * 0.5
+            dots.addPath(Shapes.circle(CGPoint(x: c.x + cos(mid) * R * 0.7, y: c.y + sin(mid) * R * 0.7), R * 0.075))
+            dots2.addPath(Shapes.circle(CGPoint(x: c.x + cos(mid) * R * 0.47, y: c.y + sin(mid) * R * 0.47), R * 0.04))
             sep.move(to: c)
-            sep.addLine(to: CGPoint(x: c.x + cos(a) * R, y: c.y + sin(a) * R))
+            sep.addLine(to: CGPoint(x: c.x + cos(a0) * R, y: c.y + sin(a0) * R))
         }
-        gc.stroke(sep, with: .color(Color.white.opacity(0.85)), lineWidth: 3)
+        gc.fill(dots, with: .color(Color.white.opacity(0.5 * crisp)))
+        gc.fill(dots2, with: .color(Color.white.opacity(0.4 * crisp)))
+        gc.stroke(sep, with: .color(Color.white.opacity(0.85 * crisp)), lineWidth: 3)
         gc.stroke(Shapes.circle(c, R), with: .color(Color.white.opacity(0.7)), lineWidth: 3)
 
         var lights = gc
         lights.blendMode = .plusLighter
+        // Speed streaks: bright arcs that only appear in a fast spin.
+        if speed > 0.3 {
+            var arcs = Path()
+            let len: CGFloat = 0.5 + 1.3 * speed
+            for k in 0..<6 {
+                let rr: CGFloat = R * (0.3 + 0.11 * CGFloat(k))
+                let a0: CGFloat = wheelAngle * (1 + 0.1 * CGFloat(k)) + CGFloat(k) * 1.1
+                arcs.move(to: CGPoint(x: c.x + cos(a0) * rr, y: c.y + sin(a0) * rr))
+                arcs.addArc(center: c, radius: rr, startAngle: .radians(Double(a0)), endAngle: .radians(Double(a0 + len)), clockwise: false)
+            }
+            let arcOp: Double = Double((speed - 0.3) * 0.5)
+            lights.stroke(arcs, with: .color(Color.white.opacity(arcOp)), style: StrokeStyle(lineWidth: R * 0.025, lineCap: .round))
+        }
+        // The winning segment glows after the wheel settles.
+        if wheelFlash > 0.02 && wheelWin >= 0 && wheelWin < wedges.count {
+            let fo: Double = Double(wheelFlash)
+            let pulse: Double = 0.7 + 0.3 * Double(sin(time * 9))
+            lights.fill(wedges[wheelWin], with: .color(Color.white.opacity(0.42 * fo * pulse)))
+        }
+        // Bulb lights around the rim chase after a win.
+        var bulbs = Path()
+        var brightBulbs = Path()
         for k in 0..<16 {
             let a: CGFloat = wheelAngle + CGFloat(k) * .pi / 8 + seg / 4
             let lp = CGPoint(x: c.x + cos(a) * R * 1.05, y: c.y + sin(a) * R * 1.05)
-            let tw: CGFloat = 0.5 + 0.5 * sin(animT * 3 + CGFloat(k))
-            let op: Double = Double(min(1, 0.45 + 0.4 * speed + 0.15 * tw))
-            lights.fill(Shapes.circle(lp, R * 0.026), with: .color(Color(hex: 0xFFF6C8).opacity(op)))
+            let tw: CGFloat = sin(animT * 3 + CGFloat(k))
+            let chase: Bool = wheelFlash > 0.1 && (k + Int(time * 12)) % 4 == 0
+            if tw > 0.3 || chase || speed > 0.4 {
+                brightBulbs.addPath(Shapes.circle(lp, R * 0.032))
+            } else {
+                bulbs.addPath(Shapes.circle(lp, R * 0.026))
+            }
         }
+        lights.fill(bulbs, with: .color(Color(hex: 0xFFF6C8).opacity(0.5)))
+        lights.fill(brightBulbs, with: .color(Color(hex: 0xFFF6C8).opacity(0.95)))
         let glossCenter = CGPoint(x: c.x - R * 0.35, y: c.y - R * 0.45)
         lights.fill(Shapes.circle(c, R), with: .radialGradient(Gradient(colors: [Color.white.opacity(0.3), Color.white.opacity(0)]),
                                                                 center: glossCenter, startRadius: 0, endRadius: R * 0.9))
         let hubR: CGFloat = R * 0.17
         let hubLight = CGPoint(x: c.x - hubR * 0.3, y: c.y - hubR * 0.35)
+        gc.fill(Shapes.circle(CGPoint(x: c.x, y: c.y + hubR * 0.12), hubR), with: .color(Color.black.opacity(0.25)))
         gc.fill(Shapes.circle(c, hubR), with: .radialGradient(Gradient(colors: [Color.white, Color(hex: 0xFFC83D), Color(hex: 0xE07A10)]),
                                                               center: hubLight, startRadius: 0, endRadius: hubR * 1.3))
         gc.fill(Shapes.star(center: c, outer: hubR * 0.6, inner: hubR * 0.27, points: 5, rotation: wheelAngle),
@@ -1412,7 +1710,8 @@ private final class FidgetSim {
         tri.addLine(to: CGPoint(x: R * 0.09, y: -R * 0.06))
         tri.addLine(to: CGPoint(x: 0, y: R * 0.17))
         tri.closeSubpath()
-        pg.fill(tri, with: .linearGradient(Gradient(colors: [Color(hex: 0xFF5C7A), Color(hex: 0xC0204A)]),
+        pg.fill(tri.applying(CGAffineTransform(translationX: 2, y: 4)), with: .color(Color.black.opacity(0.3)))
+        pg.fill(tri, with: .linearGradient(Gradient(colors: [Color(hex: 0xFF7A9A), Color(hex: 0xC0204A)]),
                                            startPoint: CGPoint(x: 0, y: -R * 0.06), endPoint: CGPoint(x: 0, y: R * 0.17)))
         pg.stroke(tri, with: .color(Color.white), lineWidth: 3)
         pg.fill(Shapes.circle(CGPoint(x: 0, y: -R * 0.02), R * 0.035), with: .color(Color.white))
@@ -1420,66 +1719,110 @@ private final class FidgetSim {
 
     // Bands
 
+    private func pegRadius() -> CGFloat {
+        clamp(min(size.width, size.height) * 0.028, 11, 20)
+    }
+
     private func drawPeg(_ gc: inout GraphicsContext, _ p: CGPoint) {
-        let r: CGFloat = 17
-        gc.fill(Shapes.circle(CGPoint(x: p.x + 2, y: p.y + 5), r), with: .color(Color.black.opacity(0.3)))
+        let r: CGFloat = pegRadius()
+        gc.fill(Shapes.circle(CGPoint(x: p.x + r * 0.12, y: p.y + r * 0.3), r), with: .color(Color.black.opacity(0.32)))
         let light = CGPoint(x: p.x - r * 0.35, y: p.y - r * 0.4)
         gc.fill(Shapes.circle(p, r), with: .radialGradient(Gradient(colors: [Color.white, Color(hex: 0xFFD23F), Color(hex: 0xC07A10)]),
                                                            center: light, startRadius: 0, endRadius: r * 1.4))
         gc.fill(Shapes.circle(p, r * 0.35), with: .color(Color(hex: 0x7A4A10).opacity(0.6)))
+        gc.fill(Shapes.circle(CGPoint(x: p.x - r * 0.4, y: p.y - r * 0.42), r * 0.18), with: .color(Color.white.opacity(0.85)))
+    }
+
+    /// The band as a smooth line, with a little visible buzz right after a pluck.
+    private func bandPath(_ i: Int) -> Path {
+        var path = Path()
+        let bd = bands[i]
+        let samples = 28
+        for sIdx in 0...samples {
+            let u: CGFloat = CGFloat(sIdx) / CGFloat(samples)
+            var pt = bandPoint(i, u)
+            if bd.buzz > 0 {
+                let shape: CGFloat = sin(u * .pi * 3)
+                let wiggle: CGFloat = sin(time * 48 + CGFloat(i) * 1.7)
+                pt.y += bd.buzz * shape * wiggle
+            }
+            if sIdx == 0 {
+                path.move(to: pt)
+            } else {
+                path.addLine(to: pt)
+            }
+        }
+        return path
     }
 
     private func drawBands(_ gc: inout GraphicsContext) {
         guard bands.count == 4 else { return }
         let first = bands[0]
         let last = bands[3]
-        let board = CGRect(x: first.a.x - 60, y: first.a.y - 70,
-                           width: (first.b.x - first.a.x) + 120, height: (last.a.y - first.a.y) + 140)
-        let boardPath = Path(roundedRect: board, cornerRadius: 36)
-        gc.fill(boardPath, with: .linearGradient(Gradient(colors: [Color.white.opacity(0.12), Color.white.opacity(0.04)]),
+        let padX: CGFloat = pegRadius() * 3.2
+        let padY: CGFloat = max(bandMax * 0.9, pegRadius() * 3)
+        let board = CGRect(x: first.a.x - padX, y: first.a.y - padY,
+                           width: (first.b.x - first.a.x) + padX * 2, height: (last.a.y - first.a.y) + padY * 2)
+        let corner: CGFloat = min(36, padX)
+        let boardPath = Path(roundedRect: board, cornerRadius: corner)
+        gc.fill(boardPath, with: .linearGradient(Gradient(colors: [Color.white.opacity(0.14), Color.white.opacity(0.04)]),
                                                  startPoint: CGPoint(x: board.minX, y: board.minY),
                                                  endPoint: CGPoint(x: board.maxX, y: board.maxY)))
-        gc.stroke(boardPath, with: .color(Color.white.opacity(0.22)), lineWidth: 1.5)
+        gc.stroke(boardPath, with: .color(Color.white.opacity(0.24)), lineWidth: 1.5)
         // Pegboard holes
         var holes = Path()
-        var y: CGFloat = board.minY + 30
-        while y < board.maxY - 20 {
-            var x: CGFloat = board.minX + 30
-            while x < board.maxX - 20 {
+        let holeStep: CGFloat = max(30, pegRadius() * 2.8)
+        var y: CGFloat = board.minY + holeStep * 0.6
+        while y < board.maxY - holeStep * 0.4 {
+            var x: CGFloat = board.minX + holeStep * 0.6
+            while x < board.maxX - holeStep * 0.4 {
                 holes.addPath(Shapes.circle(CGPoint(x: x, y: y), 3))
-                x += 48
+                x += holeStep
             }
-            y += 48
+            y += holeStep
         }
-        gc.fill(holes, with: .color(Color.black.opacity(0.18)))
+        gc.fill(holes, with: .color(Color.black.opacity(0.2)))
 
+        var paths: [Path] = []
+        var thicks: [CGFloat] = []
+        var energies: [CGFloat] = []
         for i in bands.indices {
             let bd = bands[i]
-            let mid = bd.a.lerp(to: bd.b, 0.5)
-            let ctrl = CGPoint(x: mid.x + bd.disp.x * 2, y: mid.y + bd.disp.y * 2)
-            var path = Path()
-            path.move(to: bd.a)
-            path.addQuadCurve(to: bd.b, control: ctrl)
             let stretch: CGFloat = min(bd.disp.length / max(bandMax, 1), 1.2)
-            let thick: CGFloat = max(6, 18 - 8 * stretch)
-            let hue = FidgetSim.bandHues[i]
-            let energy: CGFloat = min(1, stretch + bd.vel.length / 600)
-
-            var lg = gc
-            lg.blendMode = .plusLighter
-            let glowOp: Double = Double(0.22 + 0.5 * energy)
-            let glowCol = Color.hue(hue, s: 0.8, b: 1, opacity: glowOp)
-            lg.drawLayer { l in
-                l.addFilter(.blur(radius: 12))
-                l.stroke(path, with: .color(glowCol), style: StrokeStyle(lineWidth: thick * 2, lineCap: .round))
+            let base: CGFloat = clamp(min(size.width, size.height) * 0.026, 10, 18)
+            thicks.append(max(base * 0.4, base - base * 0.45 * stretch))
+            let buzzE: CGFloat = bd.buzz / max(bandMax * 0.1, 1)
+            energies.append(min(1, stretch + bd.vel.length / 600 + buzzE))
+            paths.append(bandPath(i))
+        }
+        // One shared glow layer for every band.
+        let glowPaths = paths
+        let glowThick = thicks
+        let glowEnergy = energies
+        var lg = gc
+        lg.blendMode = .plusLighter
+        lg.drawLayer { l in
+            l.addFilter(.blur(radius: 12))
+            for i in 0..<glowPaths.count {
+                let op: Double = Double(0.22 + 0.55 * glowEnergy[i])
+                let col = Color.hue(FidgetSim.bandHues[i], s: 0.8, b: 1, opacity: op)
+                l.stroke(glowPaths[i], with: .color(col), style: StrokeStyle(lineWidth: glowThick[i] * 2.2, lineCap: .round))
             }
-            let shadowPath = path.applying(CGAffineTransform(translationX: 0, y: 8))
+        }
+        for i in bands.indices {
+            let bd = bands[i]
+            let path = paths[i]
+            let thick = thicks[i]
+            let hue = FidgetSim.bandHues[i]
+            let shadowPath = path.applying(CGAffineTransform(translationX: 0, y: thick * 0.6))
             gc.stroke(shadowPath, with: .color(Color.black.opacity(0.25)), style: StrokeStyle(lineWidth: thick, lineCap: .round))
             let bodyGrad = Gradient(colors: [Color.hue(hue, s: 0.85, b: 0.9), Color.hue(hue + 0.08, s: 0.7, b: 1), Color.hue(hue, s: 0.85, b: 0.9)])
             gc.stroke(path, with: .linearGradient(bodyGrad, startPoint: bd.a, endPoint: bd.b),
                       style: StrokeStyle(lineWidth: thick, lineCap: .round))
+            let under = path.applying(CGAffineTransform(translationX: 0, y: thick * 0.25))
+            gc.stroke(under, with: .color(Color.black.opacity(0.18)), style: StrokeStyle(lineWidth: max(1.5, thick * 0.3), lineCap: .round))
             let hl = path.applying(CGAffineTransform(translationX: 0, y: -thick * 0.22))
-            gc.stroke(hl, with: .color(Color.white.opacity(0.45)), style: StrokeStyle(lineWidth: max(1.5, thick * 0.22), lineCap: .round))
+            gc.stroke(hl, with: .color(Color.white.opacity(0.55)), style: StrokeStyle(lineWidth: max(1.5, thick * 0.2), lineCap: .round))
             drawPeg(&gc, bd.a)
             drawPeg(&gc, bd.b)
         }
@@ -1491,18 +1834,24 @@ private final class FidgetSim {
         let w = size.width
         let h = size.height
         let floorRect = CGRect(x: 0, y: floorY, width: w, height: h - floorY)
-        gc.fill(Path(floorRect), with: .linearGradient(Gradient(colors: [Color.white.opacity(0.16), Color.white.opacity(0.04)]),
+        gc.fill(Path(floorRect), with: .linearGradient(Gradient(colors: [Color.white.opacity(0.18), Color.white.opacity(0.04)]),
                                                        startPoint: CGPoint(x: 0, y: floorY), endPoint: CGPoint(x: 0, y: h)))
         var line = Path()
         line.move(to: CGPoint(x: 0, y: floorY))
         line.addLine(to: CGPoint(x: w, y: floorY))
-        gc.stroke(line, with: .color(Color.white.opacity(0.35)), lineWidth: 2)
+        gc.stroke(line, with: .color(Color.white.opacity(0.4)), lineWidth: 2)
 
-        // Shadows
+        // Coloured light pooled on the floor under each ball, then a soft contact shadow.
+        var pool = gc
+        pool.blendMode = .plusLighter
         for b in balls {
             let gap: CGFloat = max(0, floorY - (b.pos.y + b.r))
             let close: CGFloat = clamp(1 - gap / max(h * 0.7, 1), 0.15, 1)
             let sw: CGFloat = b.r * 2 * (0.5 + 0.5 * close)
+            let lightRect = CGRect(x: b.pos.x - sw, y: floorY - sw * 0.1, width: sw * 2, height: sw * 0.3)
+            pool.fill(Path(ellipseIn: lightRect), with: .radialGradient(
+                Gradient(colors: [Color.hue(b.hue, s: 0.7, b: 1, opacity: 0.22 * Double(close)), Color.hue(b.hue, s: 0.7, b: 1, opacity: 0)]),
+                center: CGPoint(x: b.pos.x, y: floorY + sw * 0.05), startRadius: 0, endRadius: sw))
             let rect = CGRect(x: b.pos.x - sw / 2, y: floorY - sw * 0.08, width: sw, height: sw * 0.16)
             gc.fill(Path(ellipseIn: rect), with: .color(Color.black.opacity(Double(0.35 * close))))
         }
@@ -1517,31 +1866,65 @@ private final class FidgetSim {
 
     private func drawBall(_ gc: inout GraphicsContext, _ b: FidgetBall, raised: Bool) {
         let r = b.r
-        if raised {
+        let speed: CGFloat = b.vel.length
+        let glowAmt: CGFloat = raised ? 1 : clamp(b.glow, 0, 1)
+        if glowAmt > 0.03 {
             var glow = gc
             glow.blendMode = .plusLighter
-            let col = Color.hue(b.hue, s: 0.7, b: 1, opacity: 0.6)
-            glow.drawLayer { l in
-                l.addFilter(.blur(radius: 16))
-                l.fill(Shapes.circle(b.pos, r * 1.25), with: .color(col))
-            }
+            let gOp: Double = 0.55 * Double(glowAmt)
+            let grad = Gradient(colors: [Color.hue(b.hue, s: 0.7, b: 1, opacity: gOp), Color.hue(b.hue, s: 0.7, b: 1, opacity: 0)])
+            glow.fill(Shapes.circle(b.pos, r * 1.7), with: .radialGradient(grad, center: b.pos, startRadius: r * 0.6, endRadius: r * 1.7))
+        }
+        // A glowing comet trail for fast balls.
+        if speed > 500 && motion > 0 {
+            let tail = b.pos - b.vel * 0.045
+            var trail = Path()
+            trail.move(to: tail)
+            trail.addLine(to: b.pos)
+            var tg = gc
+            tg.blendMode = .plusLighter
+            let op: Double = Double(min(0.45, (speed - 500) / 3000))
+            let tGrad = Gradient(colors: [Color.hue(b.hue, s: 0.6, b: 1, opacity: 0), Color.hue(b.hue, s: 0.6, b: 1, opacity: op)])
+            tg.stroke(trail, with: .linearGradient(tGrad, startPoint: tail, endPoint: b.pos),
+                      style: StrokeStyle(lineWidth: r * 1.5, lineCap: .round))
         }
         var g = gc
         g.translateBy(x: b.pos.x, y: b.pos.y)
-        let sq: CGFloat = b.squash * 0.14
+        // Stretch along the direction of travel...
+        let stretch: CGFloat = motion > 0 ? min(speed / 3200, 0.2) : 0
+        if stretch > 0.01 {
+            let ang: Double = Double(atan2(b.vel.y, b.vel.x))
+            g.rotate(by: .radians(ang))
+            g.scaleBy(x: 1 + stretch, y: 1 - stretch * 0.6)
+            g.rotate(by: .radians(-ang))
+        }
+        // ...and squash flat on impact.
+        let sq: CGFloat = b.squash * 0.16
         let grow: CGFloat = raised ? 1.06 : 1
         g.scaleBy(x: (1 + sq) * grow, y: (1 - sq) * grow)
         let light = CGPoint(x: -r * 0.35, y: -r * 0.4)
-        let grad = Gradient(colors: [Color.hue(b.hue, s: 0.22, b: 1), Color.hue(b.hue, s: 0.85, b: 1), Color.hue(b.hue, s: 0.95, b: 0.55)])
-        g.fill(Shapes.circle(.zero, r), with: .radialGradient(grad, center: light, startRadius: 0, endRadius: r * 1.6))
+        let stops: [Gradient.Stop] = [
+            Gradient.Stop(color: Color.hue(b.hue, s: 0.15, b: 1), location: 0),
+            Gradient.Stop(color: Color.hue(b.hue, s: 0.8, b: 1), location: 0.32),
+            Gradient.Stop(color: Color.hue(b.hue, s: 0.95, b: 0.78), location: 0.75),
+            Gradient.Stop(color: Color.hue(b.hue, s: 1, b: 0.5), location: 1),
+        ]
+        g.fill(Shapes.circle(.zero, r), with: .radialGradient(Gradient(stops: stops), center: light, startRadius: 0, endRadius: r * 1.6))
+        // Coloured bounce light from below.
+        var rimLight = Path()
+        rimLight.addArc(center: .zero, radius: r * 0.86, startAngle: .degrees(35), endAngle: .degrees(145), clockwise: false)
+        g.stroke(rimLight, with: .color(Color.hue(b.hue + 0.1, s: 0.5, b: 1, opacity: 0.45)),
+                 style: StrokeStyle(lineWidth: r * 0.1, lineCap: .round))
         // Candy band
         var band = Path()
-        band.addArc(center: .zero, radius: r * 0.78, startAngle: .degrees(20), endAngle: .degrees(160), clockwise: false)
-        g.stroke(band, with: .color(Color.white.opacity(0.22)), style: StrokeStyle(lineWidth: r * 0.12, lineCap: .round))
-        let spec = CGRect(x: -r * 0.6, y: -r * 0.68, width: r * 0.55, height: r * 0.32)
-        g.fill(Path(ellipseIn: spec), with: .color(Color.white.opacity(0.75)))
+        band.addArc(center: .zero, radius: r * 0.62, startAngle: .degrees(200), endAngle: .degrees(320), clockwise: false)
+        g.stroke(band, with: .color(Color.white.opacity(0.2)), style: StrokeStyle(lineWidth: r * 0.12, lineCap: .round))
+        let spec = CGRect(x: -r * 0.6, y: -r * 0.68, width: r * 0.58, height: r * 0.34)
+        let specGrad = Gradient(colors: [Color.white.opacity(0.9), Color.white.opacity(0.1)])
+        g.fill(Path(ellipseIn: spec), with: .linearGradient(specGrad, startPoint: CGPoint(x: 0, y: spec.minY), endPoint: CGPoint(x: 0, y: spec.maxY)))
+        g.fill(Shapes.circle(CGPoint(x: -r * 0.12, y: -r * 0.55), r * 0.06), with: .color(Color.white.opacity(0.95)))
         g.fill(Shapes.circle(CGPoint(x: r * 0.42, y: r * 0.45), r * 0.07), with: .color(Color.white.opacity(0.35)))
-        g.stroke(Shapes.circle(.zero, r), with: .color(Color.white.opacity(0.18)), lineWidth: 1.5)
+        g.stroke(Shapes.circle(.zero, r), with: .color(Color.white.opacity(0.2)), lineWidth: 1.5)
     }
 
     // Patterns
@@ -1552,36 +1935,48 @@ private final class FidgetSim {
         for i in tiles.indices {
             let t = tiles[i]
             let c = tileCenter(i)
-            let scale: CGFloat = 1 + 0.08 * t.flash
+            let scale: CGFloat = 1 + 0.1 * t.flash
             let side: CGFloat = (tileSize - gap) * scale
             let rect = CGRect(x: c.x - side / 2, y: c.y - side / 2, width: side, height: side)
-            let path = Path(roundedRect: rect, cornerRadius: side * 0.18)
-            gc.fill(path.applying(CGAffineTransform(translationX: 0, y: 5)), with: .color(Color.black.opacity(0.22)))
+            let path = Path(roundedRect: rect, cornerRadius: side * 0.2)
+            gc.fill(path.applying(CGAffineTransform(translationX: 0, y: side * 0.06)), with: .color(Color.black.opacity(0.25)))
             if t.pattern == 0 {
-                gc.fill(path, with: .linearGradient(Gradient(colors: [Color.hue(t.hue, s: 0.35, b: 0.72), Color.hue(t.hue, s: 0.45, b: 0.55)]),
+                gc.fill(path, with: .linearGradient(Gradient(colors: [Color.hue(t.hue, s: 0.4, b: 0.78), Color.hue(t.hue, s: 0.5, b: 0.58)]),
                                                     startPoint: CGPoint(x: rect.minX, y: rect.minY),
                                                     endPoint: CGPoint(x: rect.maxX, y: rect.maxY)))
-                gc.fill(Shapes.circle(c, side * 0.06), with: .color(Color.white.opacity(0.25)))
+                gc.fill(Shapes.circle(c, side * 0.06), with: .color(Color.white.opacity(0.3)))
             } else {
-                gc.fill(path, with: .linearGradient(Gradient(colors: [Color.hue(t.hue, s: 0.7, b: 1), Color.hue(t.hue + 0.06, s: 0.9, b: 0.85)]),
+                gc.fill(path, with: .linearGradient(Gradient(colors: [Color.hue(t.hue, s: 0.72, b: 1), Color.hue(t.hue + 0.06, s: 0.92, b: 0.85)]),
                                                     startPoint: CGPoint(x: rect.minX, y: rect.minY),
                                                     endPoint: CGPoint(x: rect.maxX, y: rect.maxY)))
                 var pg = gc
                 pg.clip(to: path)
                 drawPattern(&pg, t, rect)
             }
+            var rg = gc
+            rg.blendMode = .plusLighter
             // Ripple of colour from nearby taps
             let rip = rippleAt(t)
             if rip.1 > 0.02 {
-                var rg = gc
-                rg.blendMode = .plusLighter
                 rg.fill(path, with: .color(Color.hue(rip.0, s: 0.7, b: 1, opacity: Double(rip.1) * 0.55)))
+            }
+            // A just-tapped tile glows in its own colour.
+            if t.flash > 0.03 {
+                rg.fill(path, with: .color(Color.hue(t.hue, s: 0.5, b: 1, opacity: Double(t.flash) * 0.35)))
+            }
+            // A slow wave of light rolls across the board on its own.
+            if motion > 0 {
+                let wave: CGFloat = max(0, sin(animT * 0.9 - CGFloat(t.col + t.row) * 0.55))
+                let w4: CGFloat = wave * wave * wave * wave
+                if w4 > 0.05 {
+                    rg.fill(path, with: .color(Color.white.opacity(Double(w4) * 0.12)))
+                }
             }
             // Gloss
             let glossRect = CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height * 0.5)
             var gl = gc
             gl.clip(to: path)
-            gl.fill(Path(glossRect), with: .linearGradient(Gradient(colors: [Color.white.opacity(0.25), Color.white.opacity(0)]),
+            gl.fill(Path(glossRect), with: .linearGradient(Gradient(colors: [Color.white.opacity(0.3), Color.white.opacity(0)]),
                                                            startPoint: CGPoint(x: 0, y: rect.minY),
                                                            endPoint: CGPoint(x: 0, y: rect.midY)))
             gc.stroke(path, with: .color(Color.white.opacity(0.3 + 0.5 * Double(t.flash))), lineWidth: 1.5)

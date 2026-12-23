@@ -68,6 +68,16 @@ private struct MSStar {
     var flash: CGFloat = 0        // brightness boost, decays
     var litUntil: TimeInterval = 0
     var phase: CGFloat = 0
+    var hitAt: TimeInterval = -100   // for squash and stretch
+}
+
+/// A line of light joining two stars played one after the other.
+private struct MSLink {
+    var a: Int
+    var b: Int
+    var born: TimeInterval
+    var group: Int
+    var shine: TimeInterval = -100   // when its constellation completed and sang
 }
 
 private struct MSRing {
@@ -133,6 +143,20 @@ private final class MSSim {
     var tuneToken: Int = 0
     let throttle = Throttle()
 
+    // Constellations: stars played in a row are linked; three or more sing together as a chord.
+    var links: [MSLink] = []
+    var chain: [Int] = []
+    var chainLast: TimeInterval = 0
+    var chainGroup: Int = 0
+    var lastInstrument: Instrument = .chimes
+
+    // Aurora: soft curtains of light that brighten and take on colour as stars are played.
+    var auroraEnergy: CGFloat = 0
+    var auroraHue: Double = 0.42
+    var auroraTarget: Double = 0.42
+    var auroraClock: Double = 0
+    var holdTick: TimeInterval = 0
+
     init() {
         for i in 0..<MSConst.midis.count {
             var s = MSStar()
@@ -195,6 +219,9 @@ private final class MSSim {
         fingers.removeAll()
         rings.removeAll()
         particles.removeAll()
+        links.removeAll()
+        chain.removeAll()
+        auroraEnergy = 0
         for i in 0..<stars.count {
             stars[i].swell = 0
             stars[i].flash = 0
@@ -246,6 +273,33 @@ private final class MSSim {
         let nowT = simTime
         rings.removeAll { nowT - $0.born > 1.1 }
 
+        // Aurora: brightness eases away; colour glides toward the last star played.
+        if motion > 0 { auroraClock += dt }
+        auroraEnergy = max(0, auroraEnergy - fdt * 0.16)
+        var dh: Double = auroraTarget - auroraHue
+        dh -= (dh + 0.5).rounded(.down)
+        auroraHue += dh * min(1, dt * 0.6)
+        if auroraHue > 1 { auroraHue -= 1 }
+        if auroraHue < 0 { auroraHue += 1 }
+
+        // Constellation lines fade; ones that sang last a little longer.
+        links.removeAll { l in
+            let life: TimeInterval = l.shine > 0 ? 5.5 : 4.0
+            return nowT - l.born > life
+        }
+        if !chain.isEmpty && simTime - chainLast > 1.0 && !fingerOnStar() {
+            if Set(chain).count >= 3 { resolveConstellation() }
+            chain.removeAll()
+        }
+
+        // A star held down keeps softly ringing, like a sustained chime.
+        if simTime >= holdTick {
+            holdTick = simTime + 1.3
+            for (_, i) in fingers where i >= 0 && i < stars.count {
+                if simTime - stars[i].hitAt > 0.8 { sustain(i) }
+            }
+        }
+
         // Shooting stars (never in reduce motion).
         if let s = shooting, simTime - s.born > s.life { shooting = nil }
         if reduceMotion {
@@ -292,6 +346,7 @@ private final class MSSim {
             fingers[e.id] = i
             if i >= 0 {
                 hit(i, ctx: ctx, gain: 0.8)
+                addToChain(i)
             } else if throttle.allow("ms.sky", gap: 0.15) {
                 // Touching the empty sky makes a faint, faraway twinkle.
                 let h: CGFloat = max(size.height, 1)
@@ -304,7 +359,10 @@ private final class MSSim {
             let i = starIndex(at: e.point)
             if i != old {
                 fingers[e.id] = i
-                if i >= 0 { hit(i, ctx: ctx, gain: 0.75) }
+                if i >= 0 {
+                    hit(i, ctx: ctx, gain: 0.75)
+                    addToChain(i)
+                }
             }
         case .ended:
             if let i = fingers[e.id], i >= 0, i < stars.count, throttle.allow("ms.release", gap: 0.12) {
@@ -340,9 +398,13 @@ private final class MSSim {
             }
         }
         Haptics.tap()
+        lastInstrument = inst
 
         if !reduceMotion { stars[i].swell = 1 }
         stars[i].flash = 1
+        stars[i].hitAt = simTime
+        auroraEnergy = min(1, auroraEnergy + 0.16)
+        auroraTarget = stars[i].hue
 
         if rings.count >= MSConst.maxRings { rings.removeFirst() }
         rings.append(MSRing(center: c, born: simTime, hue: stars[i].hue, base: radius))
@@ -416,10 +478,115 @@ private final class MSSim {
         return set.sorted()
     }
 
+    // MARK: Constellations
+
+    private func fingerOnStar() -> Bool {
+        for (_, i) in fingers where i >= 0 { return true }
+        return false
+    }
+
+    /// Links a star played by a finger to the one played just before it.
+    private func addToChain(_ i: Int) {
+        guard i >= 0, i < stars.count else { return }
+        if chain.isEmpty || simTime - chainLast > 1.0 {
+            chain.removeAll()
+            chainGroup += 1
+        }
+        if let last = chain.last, last != i {
+            if links.count >= 24 { links.removeFirst() }
+            links.append(MSLink(a: last, b: i, born: simTime, group: chainGroup))
+        }
+        if chain.last != i { chain.append(i) }
+        if chain.count > 12 { chain.removeFirst() }
+        chainLast = simTime
+    }
+
+    /// Three or more linked stars sing together: a strummed chord over a warm pad,
+    /// and the constellation shines.
+    private func resolveConstellation() {
+        guard size.width > 1 else { return }
+        var unique: [Int] = []
+        for i in chain where !unique.contains(i) { unique.append(i) }
+        unique.sort()
+        if unique.count > 5 {
+            // Keep an even spread of up to five notes.
+            var picked: [Int] = []
+            for k in 0..<5 {
+                let idx: Int = k * (unique.count - 1) / 4
+                if !picked.contains(unique[idx]) { picked.append(unique[idx]) }
+            }
+            unique = picked
+        }
+        guard let lowest = unique.first else { return }
+
+        var cx: CGFloat = 0
+        for i in unique { cx += stars[i].center.x }
+        cx /= CGFloat(unique.count)
+        let pan: CGFloat = clamp(cx / size.width, 0, 1) * 2 - 1
+
+        let engine = SoundEngine.shared
+        engine.play(.pad, freq: Music.freq(MSConst.midis[lowest] - 12), gain: 0.18, pan: pan * 0.5)
+        engine.play(.boom, freq: Music.freq(MSConst.midis[lowest] - 24), gain: 0.08, pan: 0)
+        for (k, i) in unique.enumerated() {
+            let midi: Int = MSConst.midis[i]
+            let p: CGFloat = clamp(stars[i].center.x / size.width, 0, 1) * 2 - 1
+            let inst: Instrument = lastInstrument
+            let delay: Double = 0.12 + Double(k) * 0.07
+            engine.playLater(delay, inst.voice, freq: Music.freq(midi), gain: 0.42, pan: p)
+        }
+        let top: Int = MSConst.midis[unique[unique.count - 1]] + 12
+        let tail: Double = 0.2 + Double(unique.count) * 0.07
+        engine.playLater(tail, .shimmer, freq: Music.freq(top), gain: 0.1, pan: -pan * 0.5)
+        engine.playLater(tail + 0.08, .sparkle, freq: Music.freq(Music.pentatonicShift(top, by: 2)), gain: 0.08, pan: pan)
+
+        // Light every star of it briefly, and let the lines shine.
+        for i in unique {
+            stars[i].flash = 1
+            stars[i].litUntil = max(stars[i].litUntil, simTime + 0.7)
+            stars[i].hitAt = simTime + 0.12
+        }
+        for k in links.indices where links[k].group == chainGroup {
+            links[k].born = simTime
+            links[k].shine = simTime
+            let a: CGPoint = stars[links[k].a].center
+            let b: CGPoint = stars[links[k].b].center
+            let puffs: Int = reduceMotion ? 2 : 6
+            for n in 0..<puffs {
+                if particles.count >= MSConst.maxParticles { particles.removeFirst() }
+                let u: CGFloat = (CGFloat(n) + 0.5) / CGFloat(puffs)
+                let p = a.lerp(to: b, u)
+                let ang: CGFloat = rand(0, 6.28)
+                let sp: CGFloat = rand(15, 55)
+                let hue: Double = stars[links[k].a].hue + Double(u) * 0.1
+                particles.append(MSParticle(p: p, v: CGPoint(x: cos(ang) * sp, y: sin(ang) * sp - 20),
+                                            born: simTime, life: TimeInterval(rand(0.9, 1.6)),
+                                            hue: hue, size: rand(3, 6), rot: rand(0, 6.28)))
+            }
+        }
+        auroraEnergy = 1
+        Haptics.tap()
+    }
+
+    /// A gentle ring that keeps a held star singing.
+    private func sustain(_ i: Int) {
+        guard size.width > 1 else { return }
+        let pan: CGFloat = clamp(stars[i].center.x / size.width, 0, 1) * 2 - 1
+        let midi: Int = MSConst.midis[i]
+        SoundEngine.shared.play(.shimmer, freq: Music.freq(midi + 12), gain: 0.05, pan: pan)
+        if !reduceMotion { stars[i].swell = max(stars[i].swell, 0.45) }
+        if rings.count >= MSConst.maxRings { rings.removeFirst() }
+        rings.append(MSRing(center: stars[i].center, born: simTime, hue: stars[i].hue, base: radius * 0.8))
+        auroraEnergy = min(1, auroraEnergy + 0.06)
+    }
+
     // MARK: Drawing
 
     func draw(_ gc: inout GraphicsContext, size: CGSize) {
         drawSky(&gc, size: size)
+        drawAurora(&gc, size: size)
+        drawMoon(&gc, size: size)
+        drawHills(&gc, size: size)
+        drawLinks(&gc)
         drawConstellation(&gc)
         drawRings(&gc)
         drawStars(&gc)
@@ -472,6 +639,161 @@ private final class MSSim {
                       style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
             cg.fill(Shapes.circle(head, 2.5), with: .color(Color.white.opacity(fade)))
         }
+    }
+
+    // MARK: Aurora, moon and hills
+
+    private func auroraY(_ x: CGFloat, width w: CGFloat, base: CGFloat, amp: CGFloat, layer fk: Double) -> CGFloat {
+        let u: Double = Double(x / max(w, 1))
+        let t: Double = auroraClock
+        let a: Double = sin(u * 4.2 + t * 0.35 + fk * 1.7)
+        let b: Double = sin(u * 9.0 - t * 0.22 + fk)
+        return base + CGFloat(a) * amp + CGFloat(b) * amp * 0.35
+    }
+
+    /// Soft curtains of light across the top of the sky.
+    private func drawAurora(_ gc: inout GraphicsContext, size: CGSize) {
+        let w: CGFloat = size.width
+        let h: CGFloat = size.height
+        let e: Double = Double(auroraEnergy)
+        let cols: Int = 28
+        let hueOffsets: [Double] = [0, 0.1, -0.12]
+        var g = gc
+        g.blendMode = .plusLighter
+        g.drawLayer { l in
+            l.addFilter(.blur(radius: 16))
+            for k in 0..<3 {
+                let fk: Double = Double(k)
+                let baseY: CGFloat = h * CGFloat(0.1 + 0.07 * fk)
+                let amp: CGFloat = h * 0.05
+                let thick: CGFloat = h * CGFloat(0.17 - 0.03 * fk)
+                var path = Path()
+                for c in 0...cols {
+                    let x: CGFloat = w * CGFloat(c) / CGFloat(cols)
+                    let y: CGFloat = self.auroraY(x, width: w, base: baseY, amp: amp, layer: fk)
+                    if c == 0 {
+                        path.move(to: CGPoint(x: x, y: y))
+                    } else {
+                        path.addLine(to: CGPoint(x: x, y: y))
+                    }
+                }
+                var c2: Int = cols
+                while c2 >= 0 {
+                    let x: CGFloat = w * CGFloat(c2) / CGFloat(cols)
+                    let wave: Double = sin(Double(x / max(w, 1)) * 7 + self.auroraClock * 0.6 + fk)
+                    let y: CGFloat = self.auroraY(x, width: w, base: baseY, amp: amp, layer: fk) + thick * CGFloat(0.7 + 0.3 * wave)
+                    path.addLine(to: CGPoint(x: x, y: y))
+                    c2 -= 1
+                }
+                path.closeSubpath()
+                let hue: Double = self.auroraHue + hueOffsets[k]
+                let op: Double = (0.1 + 0.3 * e) * (1 - fk * 0.2)
+                let grad = Gradient(colors: [Color.hue(hue, s: 0.75, b: 1, opacity: op),
+                                             Color.hue(hue + 0.08, s: 0.8, b: 1, opacity: op * 0.5),
+                                             Color.hue(hue + 0.15, s: 0.8, b: 1, opacity: 0)])
+                let p0 = CGPoint(x: 0, y: baseY - amp)
+                let p1 = CGPoint(x: 0, y: baseY + amp + thick)
+                l.fill(path, with: .linearGradient(grad, startPoint: p0, endPoint: p1))
+            }
+        }
+    }
+
+    private func drawMoon(_ gc: inout GraphicsContext, size: CGSize) {
+        let unit: CGFloat = min(size.width, size.height)
+        let r: CGFloat = unit * 0.055
+        let c = CGPoint(x: size.width * 0.9, y: size.height * 0.12)
+        var g = gc
+        g.blendMode = .plusLighter
+        let glowR: CGFloat = r * 4
+        let glow = Gradient(colors: [Color(hex: 0xFFF3C4, opacity: 0.22), Color(hex: 0xFFF3C4, opacity: 0)])
+        g.fill(Shapes.circle(c, glowR), with: .radialGradient(glow, center: c, startRadius: 0, endRadius: glowR))
+        let disk = Gradient(colors: [Color(hex: 0xFFFBEA), Color(hex: 0xFFE7A8)])
+        let hlC = CGPoint(x: c.x - r * 0.3, y: c.y - r * 0.3)
+        gc.fill(Shapes.circle(c, r), with: .radialGradient(disk, center: hlC, startRadius: 0, endRadius: r * 1.3))
+        let craters: [(CGFloat, CGFloat, CGFloat)] = [(0.3, 0.2, 0.22), (-0.25, 0.35, 0.14), (0.05, -0.35, 0.12)]
+        for cr in craters {
+            let cc = CGPoint(x: c.x + cr.0 * r, y: c.y + cr.1 * r)
+            gc.fill(Shapes.circle(cc, cr.2 * r), with: .color(Color(hex: 0xE8C98A, opacity: 0.45)))
+        }
+    }
+
+    private func drawHills(_ gc: inout GraphicsContext, size: CGSize) {
+        let w: CGFloat = size.width
+        let h: CGFloat = size.height
+        let layers: [(base: CGFloat, amp: CGFloat, f: CGFloat, top: UInt32, bottom: UInt32)] = [
+            (base: 0.86, amp: 0.035, f: 5.0, top: 0x2A1460, bottom: 0x170A3C),
+            (base: 0.93, amp: 0.025, f: 8.0, top: 0x1A0B42, bottom: 0x0C0526),
+        ]
+        for (k, lay) in layers.enumerated() {
+            var p = Path()
+            p.move(to: CGPoint(x: 0, y: h))
+            let steps: Int = 24
+            for i in 0...steps {
+                let u: CGFloat = CGFloat(i) / CGFloat(steps)
+                let wave: CGFloat = sin(u * lay.f + CGFloat(k) * 2.1) + 0.4 * sin(u * lay.f * 2.3 + 1.1)
+                let y: CGFloat = h * (lay.base + lay.amp * wave)
+                p.addLine(to: CGPoint(x: u * w, y: y))
+            }
+            p.addLine(to: CGPoint(x: w, y: h))
+            p.closeSubpath()
+            let grad = Gradient(colors: [Color(hex: lay.top), Color(hex: lay.bottom)])
+            gc.fill(p, with: .linearGradient(grad, startPoint: CGPoint(x: 0, y: h * (lay.base - lay.amp)),
+                                             endPoint: CGPoint(x: 0, y: h)))
+        }
+    }
+
+    /// Lines of light between stars played one after another; they shine when the constellation sings.
+    private func drawLinks(_ gc: inout GraphicsContext) {
+        if links.isEmpty { return }
+        var lg = gc
+        lg.blendMode = .plusLighter
+        let now: TimeInterval = simTime
+        lg.drawLayer { layer in
+            layer.addFilter(.blur(radius: 8))
+            for l in self.links {
+                let k: Double = self.linkAlpha(l, now: now)
+                if k < 0.01 { continue }
+                let shine: Double = l.shine > 0 ? max(0, 1 - (now - l.shine) / 1.2) : 0
+                let a: CGPoint = self.stars[l.a].center
+                let b: CGPoint = self.stars[l.b].center
+                var path = Path()
+                path.move(to: a)
+                path.addLine(to: b)
+                let ca = Color.hue(self.stars[l.a].hue, s: 0.6, b: 1, opacity: k * (0.5 + 0.5 * shine))
+                let cb = Color.hue(self.stars[l.b].hue, s: 0.6, b: 1, opacity: k * (0.5 + 0.5 * shine))
+                let width: CGFloat = 8 + 10 * CGFloat(shine)
+                layer.stroke(path, with: .linearGradient(Gradient(colors: [ca, cb]), startPoint: a, endPoint: b),
+                             style: StrokeStyle(lineWidth: width, lineCap: .round))
+            }
+        }
+        for l in links {
+            let k: Double = linkAlpha(l, now: now)
+            if k < 0.01 { continue }
+            let a: CGPoint = stars[l.a].center
+            let b: CGPoint = stars[l.b].center
+            var path = Path()
+            path.move(to: a)
+            path.addLine(to: b)
+            lg.stroke(path, with: .color(Color.white.opacity(0.7 * k)),
+                      style: StrokeStyle(lineWidth: 2, lineCap: .round))
+            if l.shine > 0 && !reduceMotion {
+                // A spark of light runs along each line of a singing constellation.
+                let run: Double = (now - l.shine) * 0.8
+                let u: CGFloat = CGFloat(run - run.rounded(.down))
+                let dot: CGPoint = a.lerp(to: b, u)
+                lg.fill(Shapes.sparkle(center: dot, size: 7, rotation: CGFloat(now * 2)),
+                        with: .color(Color.white.opacity(0.9 * k)))
+            }
+        }
+    }
+
+    private func linkAlpha(_ l: MSLink, now: TimeInterval) -> Double {
+        let life: TimeInterval = l.shine > 0 ? 5.5 : 4.0
+        let age: TimeInterval = now - l.born
+        if age < 0 || age > life { return 0 }
+        let fadeIn: Double = min(1, age / 0.15)
+        let fadeOut: Double = min(1, (life - age) / 1.5)
+        return min(fadeIn, fadeOut)
     }
 
     private func drawConstellation(_ gc: inout GraphicsContext) {
@@ -531,6 +853,16 @@ private final class MSSim {
         return 1 + breathe + swell
     }
 
+    /// Squash and stretch: a struck star squishes wide, springs tall, and settles.
+    private func squashTransform(_ s: MSStar) -> CGAffineTransform {
+        if reduceMotion { return .identity }
+        let k: Double = simTime - s.hitAt
+        if k < 0 || k > 0.9 { return .identity }
+        let w: CGFloat = CGFloat(exp(-k * 5.5) * sin(k * 24)) * 0.15
+        let c: CGPoint = s.center
+        return CGAffineTransform(translationX: c.x, y: c.y).scaledBy(x: 1 + w, y: 1 - w).translatedBy(x: -c.x, y: -c.y)
+    }
+
     private func starRotation(_ s: MSStar, index: Int) -> CGFloat {
         if reduceMotion { return 0 }
         let dir: CGFloat = index % 2 == 0 ? 1 : -1
@@ -553,6 +885,7 @@ private final class MSSim {
                 let a: Double = Double(0.55 + 0.45 * boost)
                 let path = Shapes.star(center: s.center, outer: r * 1.25, inner: r * 0.7,
                                        points: 5, rotation: self.starRotation(s, index: i))
+                    .applying(self.squashTransform(s))
                 layer.fill(path, with: .color(Color.hue(s.hue, s: 0.9, b: 1, opacity: a)))
             }
         }
@@ -571,7 +904,9 @@ private final class MSSim {
             lg.fill(Shapes.circle(s.center, haloR),
                     with: .radialGradient(haloGrad, center: s.center, startRadius: 0, endRadius: haloR))
 
+            let squash: CGAffineTransform = squashTransform(s)
             let body = Shapes.star(center: s.center, outer: r, inner: r * 0.5, points: 5, rotation: rot)
+                .applying(squash)
             let coreWhite: Double = Double(0.75 + 0.25 * boost)
             let grad = Gradient(colors: [Color.white.opacity(coreWhite),
                                          Color.hue(s.hue, s: 0.45, b: 1),
@@ -582,7 +917,7 @@ private final class MSSim {
 
             // Little highlight sparkle
             let hl = CGPoint(x: s.center.x - r * 0.18, y: s.center.y - r * 0.22)
-            let sparkle = Shapes.sparkle(center: hl, size: r * 0.2, rotation: rot)
+            let sparkle = Shapes.sparkle(center: hl, size: r * 0.2, rotation: rot).applying(squash)
             lg.fill(sparkle, with: .color(Color.white.opacity(0.9)))
         }
     }

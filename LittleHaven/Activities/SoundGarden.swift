@@ -91,6 +91,21 @@ private struct GardenPlant {
     var wobble: CGFloat = 0
     var spin: CGFloat = 0
     var emit: CGFloat = 0
+    var hop: CGFloat = 0             // squash-and-stretch dance offset
+    var hopVel: CGFloat = 0
+    var hopDelay: CGFloat = -1       // seconds until the next beat reaches this plant
+    var hopAmp: CGFloat = 0
+}
+
+/// A little flower that grows wherever the grass is tapped, sways a while, then sinks back.
+private struct GardenSprout {
+    var pos: CGPoint
+    var age: CGFloat
+    var life: CGFloat
+    var hue: Double
+    var size: CGFloat
+    var petals: Int
+    var phase: CGFloat
 }
 
 private struct GardenParticle {
@@ -163,6 +178,17 @@ private final class GardenSim {
     private var animT: CGFloat = 0
     private let throttle = Throttle()
     private var strum: [Int: Int] = [:]      // touch id -> plant under the finger (-1 = none)
+    private var sprouts: [GardenSprout] = []
+    private let groundStreak = SoundStreak(window: 1.6)
+    private let strumStreak = SoundStreak(window: 1.2)
+    private static let contour: [Int] = [0, 1, 2, 4, 3, 5, 4, 7]
+
+    // Dancing: plants bounce to the rhythm of taps, and keep the beat a little while on their own.
+    private var tapTimes: [CGFloat] = []
+    private var tempo: CGFloat = 0
+    private var nextBeat: CGFloat = 0
+    private var grooveBeats: Int = 0
+    private var beatGlow: CGFloat = 0
 
     private var rainAmt: CGFloat = 0
     private var windAmt: CGFloat = 0
@@ -184,6 +210,11 @@ private final class GardenSim {
         plants = GardenSim.makePlants(choice)
         particles.removeAll()
         rings.removeAll()
+        sprouts.removeAll()
+        tapTimes.removeAll()
+        tempo = 0
+        grooveBeats = 0
+        beatGlow = 0
         rainAmt = 0; windAmt = 0; waterAmt = 0; birdAmt = 0; cricketAmt = 0; toneAmt = 0
         needsLayout = true
     }
@@ -207,6 +238,7 @@ private final class GardenSim {
         let chime: Int = p.on ? p.midi + 12 : p.midi
         SoundEngine.shared.play(.glass, freq: Music.freq(chime), gain: 0.22, pan: pan)
         playPlantVoice(p, pan: pan, on: p.on)
+        Haptics.tap()
 
         plants[i].wobble = 1
         let head = headPoint(plants[i])
@@ -352,6 +384,17 @@ private final class GardenSim {
         cricketAmt = ease(cricketAmt, cricketT, 0.02)
         toneAmt = ease(toneAmt, toneT, 0.02)
 
+        stepDance(dt)
+        var sIdx = 0
+        while sIdx < sprouts.count {
+            sprouts[sIdx].age += dt
+            if sprouts[sIdx].age >= sprouts[sIdx].life {
+                sprouts.remove(at: sIdx)
+                continue
+            }
+            sIdx += 1
+        }
+
         var k = 0
         while k < particles.count {
             particles[k].life -= dt
@@ -375,6 +418,130 @@ private final class GardenSim {
                 continue
             }
             r += 1
+        }
+    }
+
+    // MARK: Dancing
+
+    private func stepDance(_ dt: CGFloat) {
+        beatGlow *= 0.92
+        // Once the child has tapped a steady beat, the garden keeps it going for a few more beats.
+        if tempo > 0 && grooveBeats > 0 && time >= nextBeat {
+            grooveBeats -= 1
+            nextBeat += tempo
+            let fade: CGFloat = CGFloat(grooveBeats + 1) / 7
+            sendBeat(fromX: size.width * 0.5, strength: 0.55 * fade)
+        }
+        if grooveBeats <= 0 { tempo = 0 }
+        let k: CGFloat = 0.16
+        let damp: CGFloat = 0.82
+        for i in plants.indices {
+            if plants[i].hopDelay >= 0 {
+                plants[i].hopDelay -= dt
+                if plants[i].hopDelay < 0 {
+                    plants[i].hopVel += plants[i].hopAmp * 0.12
+                }
+            }
+            plants[i].hopVel = plants[i].hopVel * damp - plants[i].hop * k
+            plants[i].hop += plants[i].hopVel
+        }
+    }
+
+    /// A beat ripples out from `x`: nearer plants hop first.
+    private func sendBeat(fromX x: CGFloat, strength: CGFloat) {
+        let w: CGFloat = max(size.width, 1)
+        let amp: CGFloat = motion > 0 ? strength : strength * 0.3
+        beatGlow = max(beatGlow, strength)
+        for i in plants.indices {
+            let d: CGFloat = abs(plants[i].base.x - x) / w
+            plants[i].hopDelay = d * 0.28
+            plants[i].hopAmp = amp
+        }
+    }
+
+    /// Every tap counts toward the rhythm. Three or more evenly spaced taps set a tempo.
+    private func registerBeat(x: CGFloat) {
+        tapTimes.append(time)
+        if tapTimes.count > 5 { tapTimes.removeFirst(tapTimes.count - 5) }
+        sendBeat(fromX: x, strength: 1)
+        guard tapTimes.count >= 3 else { return }
+        var gaps: [CGFloat] = []
+        for j in 1..<tapTimes.count {
+            gaps.append(tapTimes[j] - tapTimes[j - 1])
+        }
+        let recent = Array(gaps.suffix(3))
+        var sum: CGFloat = 0
+        for g in recent { sum += g }
+        let mean: CGFloat = sum / CGFloat(recent.count)
+        guard mean > 0.22 && mean < 1.3 else { return }
+        var steady = true
+        for g in recent where abs(g - mean) > mean * 0.3 { steady = false }
+        if steady && motion > 0 {
+            tempo = mean
+            nextBeat = time + mean
+            grooveBeats = 6
+        }
+    }
+
+    // MARK: Ground taps
+
+    /// Tapping the grass grows a little flower and plays the next note of a gentle phrase;
+    /// tapping the sky scatters a twinkle. Quick taps climb and fall like a tune.
+    private func tapGround(_ pt: CGPoint) {
+        let w: CGFloat = max(size.width, 1)
+        let h: CGFloat = max(size.height, 1)
+        let n: Int = groundStreak.hit()
+        let contour = GardenSim.contour
+        let heightStep: Int = Int((1 - clamp(pt.y / h, 0, 1)) * 4)
+        let lift: Int = (n / contour.count) % 2 == 0 ? 0 : 2
+        let step: Int = heightStep + contour[n % contour.count] + lift
+        let midi: Int = Music.pentatonicStep(step, base: 60)
+        let pan: CGFloat = panFor(pt.x)
+        let engine = SoundEngine.shared
+        let gy: CGFloat = groundY(pt.x)
+        let onGround: Bool = pt.y > gy - 12
+        switch collection {
+        case "rain":
+            engine.play(.plink, freq: Music.freq(midi + 12), gain: 0.24, pan: pan)
+            engine.play(.drop, freq: Music.freq(midi), gain: 0.12, pan: pan)
+        case "nature":
+            engine.play(.marimba, freq: Music.freq(midi), gain: 0.3, pan: pan)
+            engine.play(.sparkle, freq: Music.freq(midi + 24), gain: 0.05, pan: -pan * 0.5)
+        default:
+            engine.play(.kalimba, freq: Music.freq(midi), gain: 0.28, pan: pan)
+            engine.play(.bell, freq: Music.freq(midi + 12), gain: 0.06, pan: -pan * 0.5)
+        }
+        if n > 0 && n % 8 == 7 {
+            engine.playLater(0.12, .shimmer, freq: Music.freq(midi + 12), gain: 0.1, pan: -pan)
+        }
+        Haptics.tap()
+        let hue: Double = Double(GardenSim.wrap(CGFloat(step) * 0.13 + 0.9, 1))
+        if onGround {
+            let depth: CGFloat = max(h - gy, 1)
+            let sy: CGFloat = clamp(pt.y, gy + 4, gy + depth * 0.8)
+            let s: CGFloat = clamp(min(w, h) * 0.07, 26, 60)
+            let sp = GardenSprout(pos: CGPoint(x: pt.x, y: sy), age: 0, life: motion > 0 ? 9 : 6, hue: hue,
+                                  size: s * CGFloat.random(in: 0.8...1.15), petals: Int.random(in: 5...8),
+                                  phase: rand(0, 6.28))
+            sprouts.append(sp)
+            if sprouts.count > 14 { sprouts.removeFirst(sprouts.count - 14) }
+        }
+        let count = motion > 0 ? 8 : 3
+        for _ in 0..<count {
+            if particles.count >= 160 { break }
+            let a: CGFloat = rand(0, .pi * 2)
+            let spd: CGFloat = rand(50, 150)
+            let v = CGPoint(x: cos(a) * spd, y: sin(a) * spd - 40)
+            particles.append(GardenParticle(pos: pt, vel: v, life: 1.0, maxLife: 1.0, hue: hue,
+                                            size: rand(2.5, 5), isNote: false, seed: rand(0, 6)))
+        }
+        if particles.count < 160 {
+            let nv = CGPoint(x: rand(-14, 14), y: rand(-60, -40))
+            particles.append(GardenParticle(pos: pt, vel: nv, life: 2.4, maxLife: 2.4, hue: hue,
+                                            size: clamp(min(w, h) * 0.018, 8, 14), isNote: true, seed: rand(0, 6)))
+        }
+        if rings.count < 12 {
+            rings.append(GardenRing(center: pt, age: 0, hue: hue, radius: 10))
         }
     }
 
@@ -434,8 +601,22 @@ private final class GardenSim {
         guard plants.indices.contains(i), throttle.allow("garden.strum", gap: 0.08) else { return }
         let p = plants[i]
         plants[i].wobble = max(plants[i].wobble, 0.6)
+        plants[i].hopVel += motion > 0 ? 0.06 : 0.02
         let kind: VoiceKind = p.on ? .kalimba : .harp
-        SoundEngine.shared.play(kind, freq: Music.freq(p.midi + 12), gain: 0.18, pan: panFor(p.base.x))
+        // A sweep across the garden climbs a little higher each time.
+        let st: Int = strumStreak.hit()
+        let midi: Int = Music.pentatonicShift(p.midi + 12, by: min(st, 4))
+        SoundEngine.shared.play(kind, freq: Music.freq(midi), gain: 0.2, pan: panFor(p.base.x))
+        SoundEngine.shared.play(.sparkle, freq: Music.freq(midi + 12), gain: 0.05, pan: -panFor(p.base.x))
+        Haptics.tap()
+        let head = headPoint(plants[i])
+        for _ in 0..<(motion > 0 ? 5 : 2) {
+            if particles.count >= 160 { break }
+            let a: CGFloat = rand(0, .pi * 2)
+            let spd: CGFloat = rand(40, 120)
+            particles.append(GardenParticle(pos: head, vel: CGPoint(x: cos(a) * spd, y: sin(a) * spd - 30), life: 0.9, maxLife: 0.9,
+                                            hue: p.hue, size: rand(2.5, 4.5), isNote: false, seed: rand(0, 6)))
+        }
     }
 
     // MARK: Touch
@@ -443,17 +624,15 @@ private final class GardenSim {
     func touch(_ e: TouchEvent, ctx: PlayContext) {
         switch e.phase {
         case .began:
+            registerBeat(x: e.point.x)
             if let i = hitPlant(e.point) {
                 strum[e.id] = i
                 toggle(i)
                 ctx.bumpTools()
             } else {
                 strum[e.id] = -1
-                if throttle.allow("garden.ground", gap: 0.15) {
-                    // Touching the grass or sky plays a soft wooden note, higher toward the top.
-                    let h: CGFloat = max(size.height, 1)
-                    let midi: Int = Music.pentatonicNote(1 - clamp(e.point.y / h, 0, 1), base: 60, octaves: 2)
-                    SoundEngine.shared.play(.tok, freq: Music.freq(midi), gain: 0.14, pan: panFor(e.point.x))
+                if throttle.allow("garden.ground", gap: 0.09) {
+                    tapGround(e.point)
                 }
             }
         case .moved:
@@ -537,6 +716,7 @@ private final class GardenSim {
             drawWater(&gc, th)
         }
         drawGround(&gc, th)
+        drawSprouts(&gc)
         for i in plants.indices {
             drawPlant(&gc, plants[i])
         }
@@ -575,6 +755,46 @@ private final class GardenSim {
         }
         gc.fill(Shapes.circle(oc, r), with: .radialGradient(Gradient(colors: [Color.white, th.orb]),
                                                            center: oc, startRadius: 0, endRadius: r))
+        var rays = gc
+        rays.blendMode = .plusLighter
+        if collection == "rain" {
+            // A slow aurora ribbon in the night sky.
+            var ribbon = Path()
+            let baseY: CGFloat = h * 0.17
+            var rx: CGFloat = 0
+            while rx <= w + 20 {
+                let u: CGFloat = rx / max(w, 1)
+                let y1: CGFloat = sin(u * .pi * 2 + animT * 0.2) * h * 0.04
+                let y2: CGFloat = sin(u * .pi * 5 - animT * 0.33) * h * 0.015
+                let pt = CGPoint(x: rx, y: baseY + y1 + y2)
+                if rx == 0 {
+                    ribbon.move(to: pt)
+                } else {
+                    ribbon.addLine(to: pt)
+                }
+                rx += 20
+            }
+            let auroraGrad = Gradient(colors: [Color(hex: 0x3EE6B5).opacity(0.16), Color(hex: 0x4FC3FF).opacity(0.2),
+                                               Color(hex: 0xB07CFF).opacity(0.16), Color(hex: 0x3EE6B5).opacity(0.12)])
+            let auroraShade = GraphicsContext.Shading.linearGradient(auroraGrad, startPoint: CGPoint(x: 0, y: baseY),
+                                                                     endPoint: CGPoint(x: w, y: baseY))
+            rays.stroke(ribbon, with: auroraShade, style: StrokeStyle(lineWidth: h * 0.07, lineCap: .round, lineJoin: .round))
+            rays.stroke(ribbon, with: auroraShade, style: StrokeStyle(lineWidth: h * 0.025, lineCap: .round, lineJoin: .round))
+        } else {
+            // Soft sunbeams turn slowly around the sun.
+            var rayPath = Path()
+            let rayLen: CGFloat = max(w, h) * 0.9
+            for k in 0..<7 {
+                let a: CGFloat = CGFloat(k) / 7 * .pi * 2 + animT * 0.03
+                let half: CGFloat = 0.07 + 0.03 * sin(animT * 0.4 + CGFloat(k))
+                rayPath.move(to: oc)
+                rayPath.addLine(to: CGPoint(x: oc.x + cos(a - half) * rayLen, y: oc.y + sin(a - half) * rayLen))
+                rayPath.addLine(to: CGPoint(x: oc.x + cos(a + half) * rayLen, y: oc.y + sin(a + half) * rayLen))
+                rayPath.closeSubpath()
+            }
+            let rayGrad = Gradient(colors: [th.orb.opacity(0.2), th.orb.opacity(0)])
+            rays.fill(rayPath, with: .radialGradient(rayGrad, center: oc, startRadius: r, endRadius: rayLen))
+        }
         // Floating motes
         var motes = gc
         motes.blendMode = .plusLighter
@@ -613,10 +833,15 @@ private final class GardenSim {
         gc.fill(far, with: .linearGradient(Gradient(colors: [th.hillFar, th.hillFar.opacity(0.85)]),
                                            startPoint: CGPoint(x: w * 0.5, y: h * 0.5),
                                            endPoint: CGPoint(x: w * 0.5, y: h)))
+        let sunlit = Gradient(colors: [Color.white.opacity(0.14), Color.white.opacity(0)])
+        gc.fill(far, with: .linearGradient(sunlit, startPoint: CGPoint(x: w * 0.5, y: h * 0.53),
+                                           endPoint: CGPoint(x: w * 0.5, y: h * 0.62)))
         let mid = hillPath(baseY: h * 0.67, amp: h * 0.04, freq: 0.9, phase: 2.2)
         gc.fill(mid, with: .linearGradient(Gradient(colors: [th.hillMid, th.hillMid.opacity(0.9)]),
                                            startPoint: CGPoint(x: w * 0.5, y: h * 0.6),
                                            endPoint: CGPoint(x: w * 0.5, y: h)))
+        gc.fill(mid, with: .linearGradient(sunlit, startPoint: CGPoint(x: w * 0.5, y: h * 0.63),
+                                           endPoint: CGPoint(x: w * 0.5, y: h * 0.7)))
     }
 
     private func drawWater(_ gc: inout GraphicsContext, _ th: GardenTheme) {
@@ -661,6 +886,15 @@ private final class GardenSim {
         gc.fill(p, with: .linearGradient(Gradient(colors: [th.groundTop, th.groundBottom]),
                                          startPoint: CGPoint(x: 0, y: h * 0.76),
                                          endPoint: CGPoint(x: 0, y: h)))
+        // The meadow glows softly on each beat.
+        if beatGlow > 0.02 {
+            var pulse = gc
+            pulse.blendMode = .plusLighter
+            let op: Double = Double(beatGlow) * 0.16
+            pulse.fill(p, with: .linearGradient(Gradient(colors: [Color.white.opacity(op), Color.white.opacity(0)]),
+                                                startPoint: CGPoint(x: 0, y: h * 0.77),
+                                                endPoint: CGPoint(x: 0, y: h * 0.9)))
+        }
         // Grass tufts
         var grass = Path()
         var gx: CGFloat = 4
@@ -710,26 +944,36 @@ private final class GardenSim {
         let wob: CGFloat = p.wobble * sin(time * 14) * 0.12
         let angle: CGFloat = swayBase + wob
 
-        let shadowRect = CGRect(x: p.base.x - s * 0.42, y: p.base.y - s * 0.05, width: s * 0.84, height: s * 0.12)
-        gc.fill(Path(ellipseIn: shadowRect), with: .color(Color.black.opacity(0.18)))
+        let hop: CGFloat = clamp(p.hop, -0.6, 0.8)
+        let stretchY: CGFloat = 1 + hop * 0.35
+        let stretchX: CGFloat = 1 - hop * 0.18
+        let shadowW: CGFloat = s * 0.84 * (1 - hop * 0.2)
+        let shadowRect = CGRect(x: p.base.x - shadowW / 2, y: p.base.y - s * 0.05, width: shadowW, height: s * 0.12)
+        gc.fill(Path(ellipseIn: shadowRect), with: .color(Color.black.opacity(0.2)))
 
         if p.bloom > 0.02 {
-            let head = headPoint(p)
+            let base = headPoint(p)
+            let head = CGPoint(x: base.x, y: p.base.y - (p.base.y - base.y) * stretchY)
             let pulse: CGFloat = 0.06 * sin(animT * 2 + p.phase)
-            let glowR: CGFloat = s * (0.55 + pulse)
-            let op: Double = 0.55 * Double(p.bloom)
-            let col = Color.hue(p.hue, s: 0.7, b: 1, opacity: op)
+            let glowR: CGFloat = s * (0.75 + pulse)
+            let op: Double = 0.5 * Double(p.bloom)
+            // A soft radial glow (no blur pass) plus a slow ring of light that breathes outward.
+            let glowGrad = Gradient(colors: [Color.hue(p.hue, s: 0.6, b: 1, opacity: op),
+                                             Color.hue(p.hue, s: 0.7, b: 1, opacity: op * 0.35),
+                                             Color.hue(p.hue, s: 0.7, b: 1, opacity: 0)])
             var lg = gc
             lg.blendMode = .plusLighter
-            lg.drawLayer { l in
-                l.addFilter(.blur(radius: 24))
-                l.fill(Shapes.circle(head, glowR), with: .color(col))
-            }
+            lg.fill(Shapes.circle(head, glowR), with: .radialGradient(glowGrad, center: head, startRadius: 0, endRadius: glowR))
+            let ringPh: CGFloat = GardenSim.wrap(animT * 0.45 + p.phase * 0.1, 1)
+            let ringR: CGFloat = s * (0.3 + 0.6 * ringPh)
+            let ringOp: Double = Double((1 - ringPh) * 0.4 * p.bloom)
+            lg.stroke(Shapes.circle(head, ringR), with: .color(Color.hue(p.hue, s: 0.4, b: 1, opacity: ringOp)), lineWidth: 2)
         }
 
         var g = gc
         g.translateBy(x: p.base.x, y: p.base.y)
         g.rotate(by: .radians(Double(angle)))
+        g.scaleBy(x: stretchX, y: stretchY)
         switch p.kind {
         case .flower: drawFlower(&g, p)
         case .cloudTree: drawCloudTree(&g, p)
@@ -865,6 +1109,7 @@ private final class GardenSim {
             for k in 0..<3 {
                 let a0: CGFloat = p.spin * 0.5 + CGFloat(k) * 2.1
                 let rr: CGFloat = R * (1.25 + 0.12 * CGFloat(k))
+                swirl.move(to: CGPoint(x: c.x + cos(a0) * rr, y: c.y + sin(a0) * rr))
                 swirl.addArc(center: c, radius: rr, startAngle: .radians(Double(a0)), endAngle: .radians(Double(a0 + 1.0)), clockwise: false)
             }
             g.stroke(swirl, with: .color(Color.white.opacity(0.6 * Double(b))), style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
@@ -1099,11 +1344,65 @@ private final class GardenSim {
         }
     }
 
+    // MARK: Sprouts
+
+    private func drawSprouts(_ gc: inout GraphicsContext) {
+        guard !sprouts.isEmpty else { return }
+        var glow = gc
+        glow.blendMode = .plusLighter
+        for sp in sprouts {
+            let grow: CGFloat = clamp(sp.age / 0.7, 0, 1)
+            let inv: CGFloat = 1 - grow
+            let pop: CGFloat = 1 - inv * inv * inv + sin(grow * .pi) * 0.14
+            let fadeOut: CGFloat = clamp((sp.life - sp.age) / 1.2, 0, 1)
+            let k: CGFloat = pop * fadeOut
+            if k < 0.01 { continue }
+            let s: CGFloat = sp.size
+            let sway: CGFloat = sin(animT * 1.6 + sp.phase) * 0.12
+            var g = gc
+            g.translateBy(x: sp.pos.x, y: sp.pos.y)
+            g.rotate(by: .radians(Double(sway)))
+            g.scaleBy(x: k * (1 - beatGlow * 0.08), y: k * (1 + beatGlow * 0.16))
+            var stem = Path()
+            stem.move(to: .zero)
+            stem.addQuadCurve(to: CGPoint(x: 0, y: -s), control: CGPoint(x: s * 0.18, y: -s * 0.5))
+            g.stroke(stem, with: .color(Color(hex: 0x2E9E55)), style: StrokeStyle(lineWidth: max(2, s * 0.07), lineCap: .round))
+            g.fill(GardenSim.leafPath(CGPoint(x: s * 0.04, y: -s * 0.38), s * 0.34, -0.6), with: .color(Color(hex: 0x5FD07A)))
+            let head = CGPoint(x: 0, y: -s)
+            let petalR: CGFloat = s * 0.36
+            let rot: CGFloat = animT * 0.3 + sp.phase
+            let petalGrad = Gradient(colors: [Color.hue(sp.hue + 0.05, s: 0.3, b: 1), Color.hue(sp.hue, s: 0.85, b: 1)])
+            g.fill(Shapes.flower(center: head, radius: petalR, petals: sp.petals, rotation: rot),
+                   with: .radialGradient(petalGrad, center: head, startRadius: 0, endRadius: petalR))
+            g.fill(Shapes.circle(head, petalR * 0.3), with: .color(Color(hex: 0xFFE27A)))
+            let headW = CGPoint(x: sp.pos.x, y: sp.pos.y - s * k)
+            let gr: CGFloat = s * 0.7 * k
+            let gOp: Double = Double(0.3 * k)
+            let gGrad = Gradient(colors: [Color.hue(sp.hue, s: 0.6, b: 1, opacity: gOp), Color.hue(sp.hue, s: 0.6, b: 1, opacity: 0)])
+            glow.fill(Shapes.circle(headW, gr), with: .radialGradient(gGrad, center: headW, startRadius: 0, endRadius: gr))
+        }
+    }
+
     // MARK: Ambient world
 
     private func drawAmbient(_ gc: inout GraphicsContext) {
         let w = size.width
         let h = size.height
+
+        // A few soft glow-motes always drift low over the meadow, so the garden is alive when idle.
+        var drift = gc
+        drift.blendMode = .plusLighter
+        for i in 0..<8 {
+            let bx: CGFloat = GardenSim.hash(i, 110) * w
+            let x: CGFloat = bx + sin(animT * 0.25 + CGFloat(i) * 1.3) * w * 0.06
+            let y: CGFloat = h * (0.62 + GardenSim.hash(i, 111) * 0.2) + cos(animT * 0.35 + CGFloat(i)) * h * 0.03
+            let tw: CGFloat = 0.5 + 0.5 * sin(animT * 1.3 + CGFloat(i) * 2.3)
+            let rr: CGFloat = 10 + 8 * tw
+            let op: Double = Double(0.1 + 0.18 * tw)
+            let c = CGPoint(x: x, y: y)
+            let mg = Gradient(colors: [Color(hex: 0xFFF6B0).opacity(op), Color(hex: 0xFFF6B0).opacity(0)])
+            drift.fill(Shapes.circle(c, rr), with: .radialGradient(mg, center: c, startRadius: 0, endRadius: rr))
+        }
 
         if toneAmt > 0.01 {
             let count = Int(10 * toneAmt + 0.5)

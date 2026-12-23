@@ -39,11 +39,10 @@ struct RootView: View {
     var body: some View {
         ZStack {
             content
-                .transition(.asymmetric(insertion: .opacity.combined(with: .scale(scale: 1.04)),
-                                        removal: .opacity))
+                .transition(.softBlur(reduce: app.reduceMotion))
             if !launched {
-                WelcomeView()
-                    .transition(.opacity.combined(with: .scale(scale: 1.15)))
+                WelcomeView(still: app.reduceMotion)
+                    .transition(app.reduceMotion ? AnyTransition.opacity : AnyTransition.opacity.combined(with: .scale(scale: 1.12)))
                     .zIndex(10)
             }
         }
@@ -82,28 +81,35 @@ struct RootView: View {
     }
 }
 
-/// Branded launch moment with a little rising arpeggio.
+/// Branded launch moment: Pip waves hello over the flowing sky, with a little rising arpeggio.
 struct WelcomeView: View {
+    var still = false
     @State private var bloom = false
 
     var body: some View {
         ZStack {
-            AuroraBackground(colors: [Color(hex: 0x6C3CF0), Color(hex: 0xFF5BC8), Color(hex: 0x23D5C8), Color(hex: 0xFFC83D)])
-            VStack(spacing: 18) {
-                CompanionView(settings: CompanionSettings(), mood: .smile, size: 170)
-                    .scaleEffect(bloom ? 1 : 0.6)
+            HavenBackdrop(colors: [Color(hex: 0x6C3CF0), Color(hex: 0xFF5BC8), Color(hex: 0x23D5C8), Color(hex: 0xFFC83D)],
+                          still: still, sparkles: 40)
+            VStack(spacing: Device.s(18, phone: 12)) {
+                CompanionView(settings: CompanionSettings(), mood: bloom ? .wave : .smile, size: Device.s(170, phone: 130), still: still)
+                    .scaleEffect(bloom || still ? 1 : 0.6)
                     .opacity(bloom ? 1 : 0)
                 Text("Little Haven")
                     .font(.rounded(64, .heavy))
                     .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
                     .shadow(color: .black.opacity(0.2), radius: 10, y: 4)
-                    .scaleEffect(bloom ? 1 : 0.85)
+                    .scaleEffect(bloom || still ? 1 : 0.85)
                     .opacity(bloom ? 1 : 0)
                 Text("a calm place to play")
                     .font(.rounded(24, .semibold))
                     .foregroundStyle(.white.opacity(0.9))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
                     .opacity(bloom ? 1 : 0)
             }
+            .padding(.horizontal, 24)
         }
         .onAppear {
             withAnimation(.spring(response: 0.8, dampingFraction: 0.6)) { bloom = true }

@@ -83,7 +83,31 @@ struct LightTrailsView: View {
                 MainActor.assumeIsolated { self.savePicture() }
             })
 
-        ctx.tools = [keepTool, undoTool, clearTool, saveTool]
+        let mirrorTool = ToolItem(
+            id: "mirror", title: "Mirror", symbol: "square.split.2x1",
+            isOn: { sim.symmetry == 2 },
+            action: {
+                sim.setSymmetry(sim.symmetry == 2 ? 1 : 2)
+                ctx.bumpTools()
+            })
+
+        let kaleidoTool = ToolItem(
+            id: "kaleido", title: "Kaleidoscope", symbol: "snowflake",
+            isOn: { sim.symmetry == 6 },
+            action: {
+                sim.setSymmetry(sim.symmetry == 6 ? 1 : 6)
+                ctx.bumpTools()
+            })
+
+        let glowTool = ToolItem(
+            id: "glowink", title: "Glow ink", symbol: "moon.stars.fill",
+            isOn: { sim.longGlow },
+            action: {
+                sim.setLongGlow(!sim.longGlow)
+                ctx.bumpTools()
+            })
+
+        ctx.tools = [mirrorTool, kaleidoTool, glowTool, keepTool, undoTool, clearTool, saveTool]
         ctx.bumpTools()
     }
 
@@ -135,16 +159,18 @@ private final class LTStroke {
     let brush: String
     let kept: Bool
     let hueBase: Double
+    let sym: Int         // 1 = plain, 2 = mirror, 6 = kaleidoscope
     var pts: [LTPoint] = []
     var active: Bool = true
     var travel: CGFloat = 0
     var sinceMark: CGFloat = 10000
     var markCount: Int = 0
 
-    init(brush: String, kept: Bool, hueBase: Double) {
+    init(brush: String, kept: Bool, hueBase: Double, sym: Int) {
         self.brush = brush
         self.kept = kept
         self.hueBase = hueBase
+        self.sym = max(1, sym)
     }
 }
 
@@ -180,6 +206,14 @@ private struct LTHead {
     var hue: Double
 }
 
+/// A soft ring of light that blooms where a stroke begins.
+private struct LTBloom {
+    var p: CGPoint
+    var born: TimeInterval
+    var hue: Double
+    var sym: Int
+}
+
 // MARK: - Simulation
 
 private final class LTSim {
@@ -206,7 +240,55 @@ private final class LTSim {
     var lastTime: [Int: TimeInterval] = [:]
     var speed: [Int: CGFloat] = [:]
 
+    // Magic modes
+    /// 1 = plain, 2 = mirror (left/right), 6 = kaleidoscope. New strokes take the current value.
+    var symmetry: Int = 1
+    /// Glow ink: unkept strokes linger and fade slowly instead of in a couple of seconds.
+    var longGlow: Bool = false
+    var fadeLife: TimeInterval { longGlow ? 9.0 : LTConst.fadeLife }
+
+    var blooms: [LTBloom] = []
+    /// Gentle parallax offset for the starry background, following the fingers.
+    var parallax: CGPoint = .zero
+    var auraPulse: CGFloat = 0
+
     var hasKept: Bool { !kept.isEmpty }
+
+    func setSymmetry(_ n: Int) {
+        symmetry = n
+        let engine = SoundEngine.shared
+        if n == 1 {
+            engine.play(.glass, freq: Music.freq(76), gain: 0.1)
+        } else {
+            let base: Int = n == 2 ? 72 : 79
+            engine.play(.shimmer, freq: Music.freq(base), gain: 0.1)
+            for k in 0..<3 {
+                engine.playLater(Double(k) * 0.08, .sparkle, freq: Music.freq(Music.pentatonicStep(k * 2 + 5, base: base)),
+                                 gain: 0.09, pan: CGFloat(k - 1) * 0.5)
+            }
+        }
+    }
+
+    func setLongGlow(_ on: Bool) {
+        longGlow = on
+        let engine = SoundEngine.shared
+        if on {
+            engine.play(.pad, freq: Music.freq(60), gain: 0.12)
+            engine.playLater(0.1, .shimmer, freq: Music.freq(84), gain: 0.08)
+        } else {
+            engine.play(.glass, freq: Music.freq(79), gain: 0.08)
+        }
+    }
+
+    /// The transform that places copy `k` of an `n`-fold symmetric stroke, around `c`.
+    func symTransform(_ k: Int, _ n: Int, _ c: CGPoint) -> CGAffineTransform {
+        if k == 0 || n <= 1 { return .identity }
+        if n == 2 {
+            return CGAffineTransform(translationX: c.x, y: c.y).scaledBy(x: -1, y: 1).translatedBy(x: -c.x, y: -c.y)
+        }
+        let a: CGFloat = CGFloat(k) * 2 * CGFloat.pi / CGFloat(n)
+        return CGAffineTransform(translationX: c.x, y: c.y).rotated(by: a).translatedBy(x: -c.x, y: -c.y)
+    }
 
     // MARK: Lifecycle
 
@@ -269,8 +351,30 @@ private final class LTSim {
         }
         sparks = keptSparks
 
+        let bloomCut: TimeInterval = simTime - 0.9
+        blooms.removeAll { $0.born < bloomCut }
+        auraPulse = max(0, auraPulse - fdt * 0.8)
+
+        // The starry background leans gently away from the fingers, for a little depth.
+        var target: CGPoint = .zero
+        if motion > 0 && !heads.isEmpty && size.width > 1 {
+            var sx: CGFloat = 0
+            var sy: CGFloat = 0
+            for (_, h) in heads {
+                sx += h.p.x
+                sy += h.p.y
+            }
+            let n: CGFloat = CGFloat(heads.count)
+            let unit: CGFloat = min(size.width, size.height)
+            let fx: CGFloat = (sx / n) / size.width - 0.5
+            let fy: CGFloat = (sy / n) / size.height - 0.5
+            let reach: CGFloat = unit * 0.035
+            target = CGPoint(x: -fx * reach, y: -fy * reach)
+        }
+        parallax = parallax.lerp(to: target, min(1, fdt * 1.6))
+
         // Fade old marks
-        let cutoff = simTime - LTConst.fadeLife
+        let cutoff = simTime - fadeLife
         for s in fading {
             var k = 0
             while k < s.pts.count && s.pts[k].t < cutoff { k += 1 }
@@ -301,7 +405,7 @@ private final class LTSim {
             active[id] = nil
             heads[id] = nil
         }
-        keptPoints -= last.pts.count
+        keptPoints -= last.pts.count * last.sym
         if keptPoints < 0 { keptPoints = 0 }
         kept.removeLast()
         fullWarned = false
@@ -315,6 +419,7 @@ private final class LTSim {
         kept.removeAll()
         fading.removeAll()
         sparks.removeAll()
+        blooms.removeAll()
         keptPoints = 0
         fullWarned = false
         refSize = .zero
@@ -417,7 +522,7 @@ private final class LTSim {
             if !insideDrawing(q) { return }   // letterbox margin
         }
 
-        let stroke = LTStroke(brush: brush, kept: makeKept, hueBase: Double.random(in: 0..<1))
+        let stroke = LTStroke(brush: brush, kept: makeKept, hueBase: Double.random(in: 0..<1), sym: symmetry)
         if makeKept {
             let wasEmpty = kept.isEmpty
             kept.append(stroke)
@@ -429,8 +534,20 @@ private final class LTSim {
         addPoint(stroke, screen: screen)
         heads[id] = LTHead(p: screen, hue: stroke.pts.last?.hue ?? stroke.hueBase)
 
-        burst(at: screen, hue: stroke.pts.last?.hue ?? stroke.hueBase, count: 10)
+        let startHue: Double = stroke.pts.last?.hue ?? stroke.hueBase
+        burst(at: screen, hue: startHue, count: 10)
+        if blooms.count >= 16 { blooms.removeFirst() }
+        blooms.append(LTBloom(p: screen, born: simTime, hue: startHue, sym: stroke.sym))
+        auraPulse = min(1, auraPulse + 0.35)
         playSound(brush: brush, id: id, at: screen, force: true)
+        if stroke.sym > 1 {
+            // Mirrored and kaleidoscope strokes start with a soft harmony a few steps above.
+            let h: CGFloat = max(size.height, 1)
+            let height: CGFloat = 1 - clamp(screen.y / h, 0, 1)
+            let midi: Int = Music.pentatonicNote(height, base: 72, octaves: 2)
+            let harmony: Int = Music.pentatonicShift(midi, by: stroke.sym == 2 ? 2 : 3)
+            SoundEngine.shared.playLater(0.05, .shimmer, freq: Music.freq(harmony), gain: 0.06)
+        }
     }
 
     private func extend(_ s: LTStroke, id: Int, screen: CGPoint, ctx: PlayContext) {
@@ -496,7 +613,7 @@ private final class LTSim {
                          sz: rand(0, 1), ph: rand(0, 6.28))
         s.pts.append(pt)
         if s.kept {
-            keptPoints += 1
+            keptPoints += s.sym
         } else {
             trimFading()
         }
@@ -504,12 +621,14 @@ private final class LTSim {
     }
 
     private func trimFading() {
+        // Symmetric strokes are drawn several times, so each of their points counts that many times.
         var total = 0
-        for s in fading { total += s.pts.count }
+        for s in fading { total += s.pts.count * s.sym }
         if total <= LTConst.maxFadingPoints { return }
-        // Drop the oldest stroke's earliest points.
-        if let first = fading.first, !first.pts.isEmpty {
-            let k = min(first.pts.count, total - LTConst.maxFadingPoints)
+        // Drop the oldest non-empty stroke's earliest points.
+        if let first = fading.first(where: { !$0.pts.isEmpty }) {
+            let excess: Int = total - LTConst.maxFadingPoints
+            let k = min(first.pts.count, (excess + first.sym - 1) / first.sym)
             first.pts.removeFirst(k)
         }
     }
@@ -591,6 +710,7 @@ private final class LTSim {
 
     func draw(_ gc: inout GraphicsContext, size: CGSize) {
         drawBackground(&gc, size: size, live: true)
+        drawSymmetryGuide(&gc, size: size)
 
         if !kept.isEmpty {
             var kg = gc
@@ -598,13 +718,16 @@ private final class LTSim {
             let s = fitScale()
             kg.translateBy(x: o.x, y: o.y)
             kg.scaleBy(x: s, y: s)
-            drawStrokes(kept, in: &kg, fade: false)
+            let kc = CGPoint(x: refSize.width * 0.5, y: refSize.height * 0.5)
+            drawStrokes(kept, in: &kg, fade: false, center: kc)
         }
+        let sc = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
         if !fading.isEmpty {
-            drawStrokes(fading, in: &gc, fade: true)
+            drawStrokes(fading, in: &gc, fade: true, center: sc)
         }
-        drawSparks(&gc)
-        drawHeads(&gc)
+        drawBlooms(&gc, center: sc)
+        drawSparks(&gc, center: sc)
+        drawHeads(&gc, center: sc)
     }
 
     /// Kept drawing only, for saving. Uses the same fit as on screen.
@@ -616,71 +739,117 @@ private final class LTSim {
         let s = fitScale()
         kg.translateBy(x: o.x, y: o.y)
         kg.scaleBy(x: s, y: s)
-        drawStrokes(kept, in: &kg, fade: false)
+        let kc = CGPoint(x: refSize.width * 0.5, y: refSize.height * 0.5)
+        drawStrokes(kept, in: &kg, fade: false, center: kc)
     }
 
     private func drawBackground(_ gc: inout GraphicsContext, size: CGSize, live: Bool) {
         let rect = CGRect(origin: .zero, size: size)
-        let bg = Gradient(colors: [Color(hex: 0x1B0A45), Color(hex: 0x2C0F63), Color(hex: 0x140633)])
+        let bg = Gradient(colors: [Color(hex: 0x1D0950), Color(hex: 0x33106E), Color(hex: 0x12053A)])
         gc.fill(Path(rect), with: .linearGradient(bg, startPoint: .zero,
                                                   endPoint: CGPoint(x: size.width * 0.35, y: size.height)))
 
-        // Two soft nebula glows.
+        // Three soft nebula glows that drift very slowly and brighten a little as you draw.
+        let drift: Double = (live && !reduceMotion) ? simTime : 0
         let r1: CGFloat = max(size.width, size.height) * 0.55
-        let c1 = CGPoint(x: size.width * 0.22, y: size.height * 0.28)
-        let g1 = Gradient(colors: [Color(hex: 0x7B2FF7, opacity: 0.30), Color(hex: 0x7B2FF7, opacity: 0)])
+        let glow: Double = 1 + 0.35 * Double(auraPulse)
+        let dx1: CGFloat = CGFloat(sin(drift * 0.05)) * size.width * 0.05
+        let dy1: CGFloat = CGFloat(cos(drift * 0.04)) * size.height * 0.04
+        let c1 = CGPoint(x: size.width * 0.22 + dx1, y: size.height * 0.28 + dy1)
+        let g1 = Gradient(colors: [Color(hex: 0x8A3BFF, opacity: 0.36 * glow), Color(hex: 0x8A3BFF, opacity: 0)])
         gc.fill(Path(rect), with: .radialGradient(g1, center: c1, startRadius: 0, endRadius: r1))
-        let c2 = CGPoint(x: size.width * 0.82, y: size.height * 0.78)
-        let g2 = Gradient(colors: [Color(hex: 0xE0409A, opacity: 0.20), Color(hex: 0xE0409A, opacity: 0)])
+        let dx2: CGFloat = CGFloat(cos(drift * 0.045)) * size.width * 0.05
+        let c2 = CGPoint(x: size.width * 0.82 + dx2, y: size.height * 0.78)
+        let g2 = Gradient(colors: [Color(hex: 0xFF4FB0, opacity: 0.26 * glow), Color(hex: 0xFF4FB0, opacity: 0)])
         gc.fill(Path(rect), with: .radialGradient(g2, center: c2, startRadius: 0, endRadius: r1 * 0.8))
+        let dy3: CGFloat = CGFloat(sin(drift * 0.035 + 1.3)) * size.height * 0.05
+        let c3 = CGPoint(x: size.width * 0.7, y: size.height * 0.18 + dy3)
+        let g3 = Gradient(colors: [Color(hex: 0x24D4FF, opacity: 0.16 * glow), Color(hex: 0x24D4FF, opacity: 0)])
+        gc.fill(Path(rect), with: .radialGradient(g3, center: c3, startRadius: 0, endRadius: r1 * 0.6))
 
-        // Faint twinkling stars.
+        // Faint twinkling stars, on a layer that leans gently with the fingers.
         let twinkleOn = live && !reduceMotion
+        let px: CGPoint = live ? parallax : .zero
         for st in bgStars {
             var tw: CGFloat = 1
             if twinkleOn {
                 tw = 0.6 + 0.4 * CGFloat(sin(simTime * 1.4 + Double(st.phase)))
             }
-            let c = CGPoint(x: st.x * size.width, y: st.y * size.height)
+            let depth: CGFloat = 0.4 + st.r * 0.4
+            let c = CGPoint(x: st.x * size.width + px.x * depth, y: st.y * size.height + px.y * depth)
             let a = Double(st.base * tw)
             gc.fill(Shapes.circle(c, st.r), with: .color(Color.white.opacity(a)))
         }
 
-        // Floating motes.
+        // Floating motes (nearer, so they lean a little more).
         if live {
             var mg = gc
             mg.blendMode = .plusLighter
             for m in motes {
-                let c = CGPoint(x: m.x * size.width, y: m.y * size.height)
+                let c = CGPoint(x: m.x * size.width + px.x * 1.6, y: m.y * size.height + px.y * 1.6)
                 let pulse: CGFloat = reduceMotion ? 1 : (0.7 + 0.3 * CGFloat(sin(simTime * 0.9 + Double(m.phase))))
                 let rr: CGFloat = m.r * 4
-                let grad = Gradient(colors: [Color.hue(m.hue, s: 0.5, b: 1, opacity: Double(0.35 * pulse)),
-                                             Color.hue(m.hue, s: 0.5, b: 1, opacity: 0)])
+                let grad = Gradient(colors: [Color.hue(m.hue, s: 0.6, b: 1, opacity: Double(0.4 * pulse)),
+                                             Color.hue(m.hue, s: 0.6, b: 1, opacity: 0)])
                 mg.fill(Shapes.circle(c, rr), with: .radialGradient(grad, center: c, startRadius: 0, endRadius: rr))
             }
         }
     }
 
-    private func drawStrokes(_ list: [LTStroke], in g: inout GraphicsContext, fade: Bool) {
+    /// Faint lines showing the mirror or kaleidoscope, so a child can see where the copies will appear.
+    private func drawSymmetryGuide(_ gc: inout GraphicsContext, size: CGSize) {
+        if symmetry <= 1 { return }
+        let c = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
+        let reach: CGFloat = max(size.width, size.height)
+        var g = gc
+        g.blendMode = .plusLighter
+        var lines = Path()
+        if symmetry == 2 {
+            lines.move(to: CGPoint(x: c.x, y: 0))
+            lines.addLine(to: CGPoint(x: c.x, y: size.height))
+        } else {
+            for k in 0..<symmetry {
+                let a: CGFloat = CGFloat(k) * 2 * CGFloat.pi / CGFloat(symmetry) - CGFloat.pi / 2
+                lines.move(to: c)
+                lines.addLine(to: CGPoint(x: c.x + cos(a) * reach, y: c.y + sin(a) * reach))
+            }
+        }
+        let breathe: Double = reduceMotion ? 1 : (0.75 + 0.25 * sin(simTime * 0.8))
+        g.stroke(lines, with: .color(Color(hex: 0xC9B6FF, opacity: 0.09 * breathe)),
+                 style: StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: [4, 10]))
+        let hubR: CGFloat = min(size.width, size.height) * 0.05
+        let hub = Gradient(colors: [Color(hex: 0xE9DDFF, opacity: 0.22 * breathe), Color(hex: 0xE9DDFF, opacity: 0)])
+        g.fill(Shapes.circle(c, hubR), with: .radialGradient(hub, center: c, startRadius: 0, endRadius: hubR))
+    }
+
+    private func drawStrokes(_ list: [LTStroke], in g: inout GraphicsContext, fade: Bool, center: CGPoint) {
         // Glow pass: blurred, added light.
         var lg = g
         lg.blendMode = .plusLighter
         lg.drawLayer { layer in
             layer.addFilter(.blur(radius: 13))
             for s in list {
-                self.drawStroke(s, in: &layer, glow: true, fade: fade)
+                for k in 0..<s.sym {
+                    var copy = layer
+                    if k > 0 { copy.concatenate(self.symTransform(k, s.sym, center)) }
+                    self.drawStroke(s, in: &copy, glow: true, fade: fade)
+                }
             }
         }
         // Crisp core pass.
         for s in list {
-            drawStroke(s, in: &g, glow: false, fade: fade)
+            for k in 0..<s.sym {
+                var copy = g
+                if k > 0 { copy.concatenate(symTransform(k, s.sym, center)) }
+                drawStroke(s, in: &copy, glow: false, fade: fade)
+            }
         }
     }
 
     private func alpha(_ p: LTPoint, fade: Bool) -> Double {
         if !fade { return 1 }
         let age: Double = simTime - p.t
-        let a: Double = 1 - age / LTConst.fadeLife
+        let a: Double = 1 - age / fadeLife
         return min(max(a, 0), 1)
     }
 
@@ -864,30 +1033,64 @@ private final class LTSim {
         }
     }
 
-    private func drawSparks(_ gc: inout GraphicsContext) {
+    private func drawSparks(_ gc: inout GraphicsContext, center: CGPoint) {
         if sparks.isEmpty { return }
-        var sg = gc
-        sg.blendMode = .plusLighter
-        for s in sparks {
-            let age: Double = simTime - s.born
-            let k: Double = 1 - age / s.life
-            if k <= 0 { continue }
-            let size: CGFloat = s.size * CGFloat(0.5 + 0.5 * k)
-            let path = Shapes.sparkle(center: s.p, size: size, rotation: s.rot)
-            sg.fill(path, with: .color(Color.hue(s.hue, s: 0.4, b: 1, opacity: k)))
+        // Sparks follow the current mirror setting, but a kaleidoscope only echoes them twice to stay light.
+        let copies: Int = symmetry == 6 ? 3 : symmetry
+        let step: Int = symmetry == 6 ? 2 : 1
+        for c in 0..<copies {
+            var sg = gc
+            sg.blendMode = .plusLighter
+            if c > 0 { sg.concatenate(symTransform(c * step, symmetry, center)) }
+            for s in sparks {
+                let age: Double = simTime - s.born
+                let k: Double = 1 - age / s.life
+                if k <= 0 { continue }
+                let size: CGFloat = s.size * CGFloat(0.5 + 0.5 * k)
+                let path = Shapes.sparkle(center: s.p, size: size, rotation: s.rot)
+                sg.fill(path, with: .color(Color.hue(s.hue, s: 0.4, b: 1, opacity: k)))
+            }
         }
     }
 
-    private func drawHeads(_ gc: inout GraphicsContext) {
+    /// Rings of light that open where each stroke begins.
+    private func drawBlooms(_ gc: inout GraphicsContext, center: CGPoint) {
+        if blooms.isEmpty { return }
+        let unit: CGFloat = min(size.width, size.height)
+        for b in blooms {
+            let k: CGFloat = clamp(CGFloat((simTime - b.born) / 0.9), 0, 1)
+            let ease: CGFloat = 1 - (1 - k) * (1 - k)
+            let r: CGFloat = unit * (0.02 + 0.09 * ease)
+            let op: Double = Double(1 - k) * 0.7
+            if op < 0.01 { continue }
+            let width: CGFloat = 1.5 + 5 * (1 - k)
+            for c in 0..<b.sym {
+                var bg = gc
+                bg.blendMode = .plusLighter
+                if c > 0 { bg.concatenate(symTransform(c, b.sym, center)) }
+                bg.stroke(Shapes.circle(b.p, r), with: .color(Color.hue(b.hue, s: 0.6, b: 1, opacity: op)), lineWidth: width)
+                bg.stroke(Shapes.circle(b.p, r * 0.72), with: .color(Color.white.opacity(op * 0.4)), lineWidth: 1)
+            }
+        }
+    }
+
+    private func drawHeads(_ gc: inout GraphicsContext, center: CGPoint) {
         if heads.isEmpty { return }
-        var hg = gc
-        hg.blendMode = .plusLighter
-        for (_, h) in heads {
-            let r: CGFloat = 34
-            let grad = Gradient(colors: [Color.white.opacity(0.75),
-                                         Color.hue(h.hue, s: 0.7, b: 1, opacity: 0.35),
-                                         Color.hue(h.hue, s: 0.7, b: 1, opacity: 0)])
-            hg.fill(Shapes.circle(h.p, r), with: .radialGradient(grad, center: h.p, startRadius: 0, endRadius: r))
+        let pulse: CGFloat = reduceMotion ? 1 : (1 + 0.08 * CGFloat(sin(simTime * 6)))
+        let r: CGFloat = 34 * pulse
+        for (id, h) in heads {
+            let copies: Int = active[id]?.sym ?? 1
+            for c in 0..<copies {
+                var hg = gc
+                hg.blendMode = .plusLighter
+                if c > 0 { hg.concatenate(symTransform(c, copies, center)) }
+                let grad = Gradient(colors: [Color.white.opacity(0.8),
+                                             Color.hue(h.hue, s: 0.75, b: 1, opacity: 0.4),
+                                             Color.hue(h.hue, s: 0.75, b: 1, opacity: 0)])
+                hg.fill(Shapes.circle(h.p, r), with: .radialGradient(grad, center: h.p, startRadius: 0, endRadius: r))
+                hg.stroke(Shapes.circle(h.p, r * 0.55), with: .color(Color.hue(h.hue, s: 0.5, b: 1, opacity: 0.45)),
+                          lineWidth: 1.5)
+            }
         }
     }
 }

@@ -7,13 +7,17 @@ enum PlayOverlay: Equatable {
     case ending
 }
 
+/// Hosts one activity. The play area dominates; controls sit in tidy glass pills at the edges.
+/// - iPhone portrait: a slim pill bar on top, a slim dock below.
+/// - iPhone landscape: slim rails on the left and right.
+/// - iPad: a pill bar on top, a collapsible visual choice tray, and a pill dock below.
 struct PlayScreen: View {
     @Environment(AppModel.self) private var app
     @State private var ctx: PlayContext
     @State private var showTools = false
-    @State private var stripCollapsed = false
     @State private var overlay: PlayOverlay? = nil
     @State private var showCaregiver = false
+    @AppStorage("little-haven.choiceTrayOpen") private var trayOpen = true
     @Environment(\.horizontalSizeClass) private var hSize
     @Environment(\.verticalSizeClass) private var vSize
 
@@ -23,11 +27,17 @@ struct PlayScreen: View {
     private var phonePortrait: Bool { hSize == .compact && vSize != .compact }
     private var isPhoneLayout: Bool { phoneLandscape || phonePortrait }
 
+    /// Button sizes, so every control on a layout is one of two sizes.
+    private var orb: CGFloat { isPhoneLayout ? 44 : 58 }
+    private var small: CGFloat { isPhoneLayout ? 40 : 50 }
+
     init(activity: ActivityID, startChoice: String) {
         _ctx = State(initialValue: PlayContext(activity: activity, choice: startChoice))
     }
 
     private var activity: ActivityID { ctx.activity }
+    private var hasChoices: Bool { !activity.choices.isEmpty }
+    private var currentChoice: ActivityChoice? { activity.choices.first { $0.id == ctx.choice } }
 
     var body: some View {
         ZStack {
@@ -36,7 +46,7 @@ struct PlayScreen: View {
 
             if let overlay {
                 overlayView(overlay)
-                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                    .transition(.softBlur(reduce: app.reduceMotion))
                     .zIndex(5)
             }
         }
@@ -58,6 +68,7 @@ struct PlayScreen: View {
             SoundEngine.shared.setMusicBed(false)
             SoundEngine.shared.setPlayGate(paused: false, muted: false)
             app.caregiverUnlocked = false
+            LastPlayed.set(app.haven.id, activity, choice: ctx.choice)
             if let o = ScreenshotMode.overlay {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { open(o) }
             }
@@ -68,7 +79,10 @@ struct PlayScreen: View {
         }
         .onChange(of: ctx.paused) { _, _ in syncGate() }
         .onChange(of: ctx.muted) { _, _ in syncGate() }
-        .onChange(of: ctx.choice) { _, c in app.remember(activity, c) }
+        .onChange(of: ctx.choice) { _, c in
+            app.remember(activity, c)
+            LastPlayed.set(app.haven.id, activity, choice: c)
+        }
     }
 
     @ViewBuilder private var layout: some View {
@@ -90,109 +104,226 @@ struct PlayScreen: View {
             .padding(.top, 4)
             .padding(.bottom, 4)
         } else {
-            VStack(spacing: 14) {
-                topBar
-                if !activity.choices.isEmpty { choiceStrip }
+            VStack(spacing: 12) {
+                padTopBar
+                if hasChoices && trayOpen {
+                    choiceTray
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
                 canvasCard
-                communicationRow
+                padDock
             }
-            .padding(.horizontal, 22)
-            .padding(.top, 14)
+            .padding(.horizontal, 20)
+            .padding(.top, 12)
             .padding(.bottom, 12)
         }
     }
 
-    // MARK: Phone controls
-
-    private let phoneOrb: CGFloat = 44
+    // MARK: iPhone portrait
 
     private var compactTopBar: some View {
         HStack(spacing: 8) {
-            homeButton(size: phoneOrb)
-            if activity.choices.isEmpty {
-                Label(activity.title, systemImage: activity.symbol)
-                    .font(.rounded(17, .heavy))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                    .shadow(color: .black.opacity(0.25), radius: 4, y: 1)
+            homeButton(size: orb)
+            if hasChoices {
+                choiceMenu(size: orb, chip: true)
             } else {
-                choiceMenu(size: phoneOrb, chip: true)
+                titleLabel(size: 17)
             }
             Spacer(minLength: 4)
-            controlCluster(vertical: false) {
-                pauseButton(size: 38)
-                muteButton(size: 38)
-                moreMenu(size: 38)
+            HStack(spacing: 6) {
+                pauseButton(size: small)
+                muteButton(size: small)
+                moreMenu(size: small)
             }
+            .glassPill()
         }
     }
 
     private var compactDock: some View {
         HStack(spacing: 8) {
-            controlCluster(vertical: false) {
-                quickPhraseButtons(size: 40)
-            }
+            HStack(spacing: 6) { quickPhraseButtons(count: 2, showText: false, size: orb) }
+                .glassPill()
             Spacer(minLength: 0)
-            controlCluster(vertical: false) {
-                commButtons(size: 40)
-            }
-            CaregiverButton(compact: true) {
-                setPaused(true)
-                showCaregiver = true
-            }
+            HStack(spacing: 6) { commButtons(showText: false, size: orb) }
+                .glassPill()
+            caregiverButton
         }
     }
 
+    // MARK: iPhone landscape
+
     private var leftRail: some View {
         VStack(spacing: 10) {
-            homeButton(size: phoneOrb)
-            if !activity.choices.isEmpty {
-                choiceMenu(size: phoneOrb, chip: false)
+            homeButton(size: orb)
+            if hasChoices {
+                choiceMenu(size: orb, chip: false)
             }
             Spacer(minLength: 0)
-            controlCluster(vertical: true) {
-                pauseButton(size: 38)
-                muteButton(size: 38)
-                moreMenu(size: 38)
+            VStack(spacing: 6) {
+                pauseButton(size: small)
+                muteButton(size: small)
+                moreMenu(size: small)
             }
+            .glassPill()
         }
     }
 
     private var rightRail: some View {
         VStack(spacing: 10) {
-            controlCluster(vertical: true) {
-                quickPhraseButtons(size: 38)
-            }
+            VStack(spacing: 6) { quickPhraseButtons(count: 2, showText: false, size: small) }
+                .glassPill()
             Spacer(minLength: 0)
-            controlCluster(vertical: true) {
-                commButtons(size: 38)
-            }
-            CaregiverButton(compact: true) {
-                setPaused(true)
-                showCaregiver = true
-            }
+            VStack(spacing: 6) { commButtons(showText: false, size: small) }
+                .glassPill()
+            caregiverButton
         }
     }
 
-    /// Groups related buttons on one soft glass capsule so the edges stay tidy.
-    @ViewBuilder private func controlCluster<Content: View>(vertical: Bool, @ViewBuilder _ content: () -> Content) -> some View {
-        Group {
-            if vertical {
-                VStack(spacing: 6) { content() }
-            } else {
-                HStack(spacing: 6) { content() }
+    // MARK: iPad
+
+    private var padTopBar: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 10) {
+                homeButton(size: small)
+                if hasChoices {
+                    trayToggle
+                } else {
+                    titleLabel(size: 26)
+                        .padding(.trailing, 12)
+                }
+            }
+            .glassPill(padding: 5)
+
+            let comp = app.haven.companion
+            if comp.presence != .hidden && comp.showInPlay {
+                TappableCompanion(settings: comp, size: comp.large ? 70 : 54, still: app.reduceMotion)
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 8) {
+                pauseButton(size: small)
+                muteButton(size: small)
+                toolsButton(size: small)
+                favoriteButton(size: small)
+            }
+            .glassPill(padding: 5)
+        }
+    }
+
+    /// The current choice, named, with a chevron that opens or folds the choice tray.
+    private var trayToggle: some View {
+        let colors = currentChoice?.colors ?? activity.colors
+        return Button {
+            UICue.toggle(!trayOpen)
+            withAnimation(.spring(response: 0.4, dampingFraction: 0.82)) { trayOpen.toggle() }
+        } label: {
+            HStack(spacing: 10) {
+                IconOrb(symbol: currentChoice?.symbol ?? activity.symbol, colors: colors, size: small - 6, glow: false)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(activity.title)
+                        .font(.rounded(14, .bold))
+                        .opacity(0.8)
+                    Text(currentChoice?.title ?? activity.title)
+                        .font(.rounded(22, .heavy))
+                }
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 15, weight: .heavy))
+                    .rotationEffect(.degrees(trayOpen ? 180 : 0))
+                    .opacity(0.85)
+            }
+            .foregroundStyle(.white)
+            .padding(.trailing, 14)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(SoftPressStyle(scale: 0.95))
+        .accessibilityLabel(activity.choicesLabel)
+        .accessibilityValue(currentChoice?.title ?? "")
+        .accessibilityHint(trayOpen ? "Hides the choices" : "Shows the choices")
+    }
+
+    private var choiceTray: some View {
+        HStack(spacing: 8) {
+            ScrollView(.horizontal) {
+                HStack(spacing: 10) {
+                    ForEach(activity.choices) { c in
+                        ChoiceChip(choice: c, selected: c.id == ctx.choice) { pick(c.id) }
+                    }
+                }
+                .padding(.vertical, 6)
+                .padding(.horizontal, 6)
+            }
+            .scrollIndicators(.hidden)
+            if let c = currentChoice {
+                choiceFavoriteButton(c)
+                    .padding(.trailing, 8)
             }
         }
-            .padding(5)
-            .background(Capsule().fill(.ultraThinMaterial))
-            .overlay(Capsule().strokeBorder(.white.opacity(0.35), lineWidth: 1))
-            .shadow(color: .black.opacity(0.15), radius: 8, y: 3)
+        .glassCard(radius: 36)
+    }
+
+    private func choiceFavoriteButton(_ c: ActivityChoice) -> some View {
+        let fav = app.isFavoriteChoice(activity, c.id)
+        return Button {
+            UICue.toggle(!fav)
+            app.toggleFavoriteChoice(activity, c.id)
+        } label: {
+            Image(systemName: fav ? "star.fill" : "star")
+                .font(.system(size: 22, weight: .bold))
+                .foregroundStyle(fav ? Palette.gold : .white)
+                .shadow(color: fav ? Palette.gold.opacity(0.7) : .clear, radius: 6)
+                .frame(width: 48, height: 48)
+                .background(Circle().fill(Color.white.opacity(0.14)))
+                .contentShape(Circle())
+                .symbolEffect(.bounce, value: fav)
+        }
+        .buttonStyle(SoftPressStyle())
+        .accessibilityLabel(fav ? "Remove \(c.title) from favorites" : "Add \(c.title) to favorites")
+    }
+
+    private var padDock: some View {
+        ViewThatFits(in: .horizontal) {
+            padDockRow(phraseText: true, commText: true)
+            padDockRow(phraseText: false, commText: true)
+            padDockRow(phraseText: false, commText: false)
+        }
+    }
+
+    private func padDockRow(phraseText: Bool, commText: Bool) -> some View {
+        let phraseSize: CGFloat = app.haven.settings.largeCards ? orb : small
+        return HStack(spacing: 12) {
+            HStack(spacing: 8) { quickPhraseButtons(count: 4, showText: phraseText, size: phraseSize) }
+                .glassPill(padding: 6)
+            Spacer(minLength: 8)
+            HStack(spacing: 8) { commButtons(showText: commText, size: orb) }
+                .glassPill(padding: 6)
+            caregiverButton
+        }
+    }
+
+    // MARK: Shared controls
+
+    private func titleLabel(size: CGFloat) -> some View {
+        Label(activity.title, systemImage: activity.symbol)
+            .font(.rounded(size, .heavy))
+            .foregroundStyle(.white)
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+            .shadow(color: .black.opacity(0.25), radius: 4, y: 1)
+    }
+
+    private var caregiverButton: some View {
+        CaregiverButton(compact: true) {
+            setPaused(true)
+            showCaregiver = true
+        }
     }
 
     private func homeButton(size: CGFloat) -> some View {
         Button {
-            SoundEngine.shared.ui(.glass, midi: 72)
+            UICue.back()
             app.go(.home)
         } label: { Image(systemName: "house.fill") }
         .buttonStyle(OrbButtonStyle(size: size))
@@ -200,27 +331,77 @@ struct PlayScreen: View {
     }
 
     private func pauseButton(size: CGFloat) -> some View {
-        Button { setPaused(!ctx.paused) } label: {
-            flatIcon(ctx.paused ? "play.fill" : "pause.fill", size: size)
+        Button {
+            let pausing = !ctx.paused
+            if pausing {
+                SoundEngine.shared.ui(.pad, midi: 64, gain: 0.3)
+            } else {
+                SoundEngine.shared.ui(.glass, midi: 79, gain: 0.3)
+            }
+            Haptics.tap()
+            setPaused(pausing)
+        } label: {
+            flatIcon(ctx.paused ? "play.fill" : "pause.fill", size: size, lit: ctx.paused)
         }
-        .buttonStyle(TileButtonStyle())
+        .buttonStyle(SoftPressStyle())
         .accessibilityLabel(ctx.paused ? "Resume" : "Pause")
     }
 
     private func muteButton(size: CGFloat) -> some View {
-        Button { ctx.muted.toggle() } label: {
-            flatIcon(ctx.muted ? "speaker.slash.fill" : "speaker.wave.2.fill", size: size)
+        Button {
+            // The cue plays before muting so the change can be heard; unmuting plays it after.
+            let muting = !ctx.muted
+            if muting { UICue.toggle(false) }
+            ctx.muted = muting
+            if !muting {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { UICue.toggle(true) }
+            }
+        } label: {
+            flatIcon(ctx.muted ? "speaker.slash.fill" : "speaker.wave.2.fill", size: size, lit: ctx.muted)
         }
-        .buttonStyle(TileButtonStyle())
+        .buttonStyle(SoftPressStyle())
         .accessibilityLabel(ctx.muted ? "Turn sound on" : "Turn sound off for now")
     }
 
-    private func flatIcon(_ symbol: String, size: CGFloat) -> some View {
+    private func toolsButton(size: CGFloat) -> some View {
+        Button {
+            UICue.tap(79, gain: 0.25)
+            showTools = true
+        } label: {
+            flatIcon("slider.horizontal.3", size: size, lit: false)
+        }
+        .buttonStyle(SoftPressStyle())
+        .accessibilityLabel("Tools")
+    }
+
+    private func favoriteButton(size: CGFloat) -> some View {
+        let fav = app.isFavorite(activity)
+        return Button {
+            UICue.toggle(!fav)
+            app.toggleFavorite(activity)
+        } label: {
+            Image(systemName: fav ? "star.fill" : "star")
+                .font(.system(size: size * 0.44, weight: .bold))
+                .foregroundStyle(fav ? Palette.gold : .white)
+                .shadow(color: fav ? Palette.gold.opacity(0.7) : .clear, radius: 6)
+                .frame(width: size, height: size)
+                .background(Circle().fill(Color.white.opacity(0.14)))
+                .contentShape(Circle())
+                .symbolEffect(.bounce, value: fav)
+        }
+        .buttonStyle(SoftPressStyle())
+        .accessibilityLabel(fav ? "Remove \(activity.title) from favorites" : "Add \(activity.title) to favorites")
+    }
+
+    /// A round icon on a faint glass disc. `lit` gives it a warm ring so a changed state stands out.
+    private func flatIcon(_ symbol: String, size: CGFloat, lit: Bool) -> some View {
         Image(systemName: symbol)
             .font(.system(size: size * 0.42, weight: .bold, design: .rounded))
-            .foregroundStyle(.white)
+            .foregroundStyle(lit ? Palette.gold : .white)
+            .contentTransition(.symbolEffect(.replace))
             .frame(width: size, height: size)
-            .background(Circle().fill(Color.white.opacity(0.14)))
+            .background(Circle().fill(Color.white.opacity(lit ? 0.24 : 0.14)))
+            .overlay(Circle().strokeBorder(Palette.gold.opacity(lit ? 0.8 : 0), lineWidth: 2))
             .contentShape(Circle())
     }
 
@@ -233,7 +414,7 @@ struct PlayScreen: View {
         if let c = currentChoice {
             let fav = app.isFavoriteChoice(activity, c.id)
             Button {
-                SoundEngine.shared.ui(.sparkle, midi: fav ? 72 : 84)
+                UICue.toggle(!fav)
                 app.toggleFavoriteChoice(activity, c.id)
             } label: {
                 Label(fav ? "Unfavorite \(c.title)" : "Favorite \(c.title)", systemImage: fav ? "star.slash" : "star")
@@ -249,7 +430,7 @@ struct PlayScreen: View {
         } label: {
             if chip {
                 HStack(spacing: 7) {
-                    roundIcon(symbol, colors: colors, size: 32)
+                    IconOrb(symbol: symbol, colors: colors, size: size - 10, glow: false)
                     Text(currentChoice?.title ?? activity.title)
                         .font(.rounded(16, .bold))
                         .lineLimit(1)
@@ -262,10 +443,9 @@ struct PlayScreen: View {
                 .padding(.leading, 5)
                 .padding(.trailing, 12)
                 .frame(height: size)
-                .background(Capsule().fill(.ultraThinMaterial))
-                .overlay(Capsule().strokeBorder(.white.opacity(0.35), lineWidth: 1))
+                .glassPill(padding: 0)
             } else {
-                roundIcon(symbol, colors: colors, size: size)
+                IconOrb(symbol: symbol, colors: colors, size: size)
             }
         }
         .accessibilityLabel(activity.choicesLabel)
@@ -275,66 +455,52 @@ struct PlayScreen: View {
     private func moreMenu(size: CGFloat) -> some View {
         Menu {
             Button {
-                SoundEngine.shared.ui(.glass, midi: 79, gain: 0.25)
+                UICue.tap(79, gain: 0.25)
                 showTools = true
             } label: { Label("Tools", systemImage: "slider.horizontal.3") }
             Button {
-                SoundEngine.shared.ui(.sparkle, midi: app.isFavorite(activity) ? 72 : 84)
+                UICue.toggle(!app.isFavorite(activity))
                 app.toggleFavorite(activity)
             } label: {
                 Label(app.isFavorite(activity) ? "Remove from favorites" : "Add to favorites",
                       systemImage: app.isFavorite(activity) ? "star.slash" : "star")
             }
         } label: {
-            flatIcon("slider.horizontal.3", size: size)
+            flatIcon("slider.horizontal.3", size: size, lit: false)
         }
         .accessibilityLabel("Tools and favorites")
     }
 
-    @ViewBuilder private func quickPhraseButtons(size: CGFloat) -> some View {
-        ForEach(app.haven.quickCards.prefix(2), id: \.self) { id in
+    @ViewBuilder private func quickPhraseButtons(count: Int, showText: Bool, size: CGFloat) -> some View {
+        ForEach(Array(app.haven.quickCards.prefix(count)), id: \.self) { id in
             if let p = app.haven.phrase(id) {
-                let color = Palette.rainbow[p.colorIndex % Palette.rainbow.count]
-                Button { say(p) } label: {
-                    roundIcon(p.symbol, colors: [color, color.opacity(0.75)], size: size)
-                }
-                .buttonStyle(TileButtonStyle())
-                .accessibilityLabel(p.text)
+                PlayPhraseButton(phrase: p, showText: showText, size: size) { say(p) }
             }
         }
     }
 
-    @ViewBuilder private func commButtons(size: CGFloat) -> some View {
-        Button { open(.voice) } label: {
-            roundIcon("bubble.left.and.text.bubble.right.fill", colors: [Color(hex: 0xFF5C9A), Color(hex: 0xB45CFF)], size: size)
+    @ViewBuilder private func commButtons(showText: Bool, size: CGFloat) -> some View {
+        PlayCommButton(title: "My Voice", symbol: "bubble.left.and.text.bubble.right.fill",
+                   colors: Palette.voiceColors, showText: showText, size: size) {
+            UICue.open(76)
+            open(.voice)
         }
-        .buttonStyle(TileButtonStyle())
-        .accessibilityLabel("My Voice")
-        Button { open(.rest) } label: {
-            roundIcon("moon.stars.fill", colors: [Color(hex: 0x4FC3FF), Color(hex: 0x5B6CFF)], size: size)
+        PlayCommButton(title: "Break", symbol: "moon.stars.fill",
+                   colors: Palette.breakColors, showText: showText, size: size) {
+            UICue.calm()
+            open(.rest)
         }
-        .buttonStyle(TileButtonStyle())
-        .accessibilityLabel("Break")
-        Button { allDone() } label: {
-            roundIcon("checkmark", colors: [Color(hex: 0x3EE6B5), Color(hex: 0x1FA67A)], size: size)
+        PlayCommButton(title: "All done", symbol: "checkmark",
+                   colors: Palette.doneColors, showText: showText, size: size) {
+            SoundEngine.shared.ui(.kalimba, midi: 72, gain: 0.3)
+            Haptics.tap()
+            allDone()
         }
-        .buttonStyle(TileButtonStyle())
-        .accessibilityLabel("All done")
-    }
-
-    private func roundIcon(_ symbol: String, colors: [Color], size: CGFloat) -> some View {
-        Image(systemName: symbol)
-            .font(.system(size: size * 0.4, weight: .bold))
-            .foregroundStyle(.white)
-            .frame(width: size, height: size)
-            .background(Circle().fill(LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)))
-            .overlay(Circle().strokeBorder(.white.opacity(0.55), lineWidth: 1.5))
-            .shadow(color: (colors.first ?? .black).opacity(0.4), radius: 5, y: 2)
     }
 
     private func pick(_ id: String) {
         guard id != ctx.choice, let c = activity.choices.first(where: { $0.id == id }) else { return }
-        SoundEngine.shared.ui(.glass, midi: 76 + (activity.choices.firstIndex(of: c) ?? 0) * 2, gain: 0.3)
+        UICue.pick(activity.choices.firstIndex(of: c) ?? 0)
         withAnimation(.spring(response: 0.35, dampingFraction: 0.7)) { ctx.choice = id }
     }
 
@@ -359,137 +525,14 @@ struct PlayScreen: View {
         ZStack {
             LinearGradient(colors: activity.colors.map { $0.opacity(0.95) }, startPoint: .topLeading, endPoint: .bottomTrailing)
                 .ignoresSafeArea()
-            Color.black.opacity(0.18).ignoresSafeArea()
+            BokehField(colors: activity.colors.map { $0.mix(with: .white, by: 0.4) }, count: 8, still: app.reduceMotion)
+            Color.black.opacity(0.16).ignoresSafeArea()
         }
     }
-
-    // MARK: Top bar
-
-    private var topBar: some View {
-        HStack(spacing: 12) {
-            Button {
-                SoundEngine.shared.ui(.glass, midi: 72)
-                app.go(.home)
-            } label: { Image(systemName: "house.fill") }
-            .buttonStyle(OrbButtonStyle(size: 56))
-            .accessibilityLabel("Home")
-
-            HStack(spacing: 10) {
-                Image(systemName: activity.symbol)
-                    .font(.system(size: 28, weight: .bold))
-                    .foregroundStyle(.white)
-                Text(activity.title)
-                    .font(.rounded(30, .heavy))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-            }
-            .shadow(color: .black.opacity(0.25), radius: 6, y: 2)
-
-            let comp = app.haven.companion
-            if comp.presence != .hidden && comp.showInPlay {
-                TappableCompanion(settings: comp, size: comp.large ? 70 : 54, still: app.reduceMotion)
-            }
-
-            Spacer(minLength: 8)
-
-            Button { setPaused(!ctx.paused) } label: {
-                Image(systemName: ctx.paused ? "play.fill" : "pause.fill")
-            }
-            .buttonStyle(OrbButtonStyle())
-            .accessibilityLabel(ctx.paused ? "Resume" : "Pause")
-
-            Button { ctx.muted.toggle() } label: {
-                Image(systemName: ctx.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-            }
-            .buttonStyle(OrbButtonStyle())
-            .accessibilityLabel(ctx.muted ? "Turn sound on" : "Turn sound off for now")
-
-            Button {
-                SoundEngine.shared.ui(.glass, midi: 79, gain: 0.25)
-                showTools = true
-            } label: {
-                Label("Tools", systemImage: "slider.horizontal.3")
-                    .font(.rounded(18, .bold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 18)
-                    .frame(height: 52)
-                    .background(Capsule().fill(.ultraThinMaterial))
-                    .overlay(Capsule().strokeBorder(.white.opacity(0.4)))
-            }
-            .buttonStyle(TileButtonStyle())
-
-            Button {
-                SoundEngine.shared.ui(.sparkle, midi: app.isFavorite(activity) ? 72 : 84)
-                app.toggleFavorite(activity)
-            } label: {
-                Image(systemName: app.isFavorite(activity) ? "star.fill" : "star")
-                    .font(.system(size: 25, weight: .bold))
-                    .foregroundStyle(app.isFavorite(activity) ? Palette.gold : .white)
-                    .frame(width: 44, height: 44)
-            }
-            .accessibilityLabel(app.isFavorite(activity) ? "Remove \(activity.title) from favorites" : "Add \(activity.title) to favorites")
-        }
-    }
-
-    // MARK: Choice strip
-
-    private var choiceStrip: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Button {
-                    withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) { stripCollapsed.toggle() }
-                } label: {
-                    HStack(spacing: 6) {
-                        Text(activity.choicesLabel).font(.rounded(17, .heavy))
-                        if stripCollapsed, let c = currentChoice {
-                            Text("· \(c.title)").font(.rounded(17, .semibold)).opacity(0.85)
-                        }
-                        Image(systemName: stripCollapsed ? "chevron.down" : "chevron.up")
-                            .font(.system(size: 13, weight: .bold))
-                    }
-                    .foregroundStyle(.white)
-                }
-                .accessibilityValue(stripCollapsed ? "collapsed" : "expanded")
-
-                if let c = currentChoice {
-                    let fav = app.isFavoriteChoice(activity, c.id)
-                    Button {
-                        SoundEngine.shared.ui(.sparkle, midi: fav ? 72 : 84)
-                        app.toggleFavoriteChoice(activity, c.id)
-                    } label: {
-                        Image(systemName: fav ? "star.fill" : "star")
-                            .font(.system(size: 22, weight: .bold))
-                            .foregroundStyle(fav ? Palette.gold : .white.opacity(0.9))
-                            .frame(width: 44, height: 36)
-                    }
-                    .accessibilityLabel(fav ? "Remove \(c.title) from favorites" : "Add \(c.title) to favorites")
-                }
-                Spacer()
-            }
-            if !stripCollapsed {
-                ScrollView(.horizontal) {
-                    HStack(spacing: 12) {
-                        ForEach(activity.choices) { c in
-                            ChoiceChip(choice: c, selected: c.id == ctx.choice) {
-                                guard c.id != ctx.choice else { return }
-                                SoundEngine.shared.ui(.glass, midi: 76 + (activity.choices.firstIndex(of: c) ?? 0) * 2, gain: 0.3)
-                                withAnimation(.spring(response: 0.35, dampingFraction: 0.7)) { ctx.choice = c.id }
-                            }
-                        }
-                    }
-                    .padding(.vertical, 4)
-                    .padding(.horizontal, 2)
-                }
-                .scrollIndicators(.hidden)
-                .transition(.opacity.combined(with: .move(edge: .top)))
-            }
-        }
-    }
-
-    private var currentChoice: ActivityChoice? { activity.choices.first { $0.id == ctx.choice } }
 
     // MARK: Canvas
+
+    private var canvasRadius: CGFloat { isPhoneLayout ? 24 : 34 }
 
     private var canvasCard: some View {
         ZStack {
@@ -502,18 +545,25 @@ struct PlayScreen: View {
                     Text(toast)
                         .font(.rounded(20, .bold))
                         .foregroundStyle(Palette.ink)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
                         .padding(.horizontal, 22).padding(.vertical, 12)
                         .background(Capsule().fill(.white))
                         .shadow(radius: 10)
                         .padding(.top, 18)
+                        .padding(.horizontal, 12)
                     Spacer()
                 }
                 .transition(.move(edge: .top).combined(with: .opacity))
                 .allowsHitTesting(false)
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: isPhoneLayout ? 24 : 34, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: isPhoneLayout ? 24 : 34, style: .continuous).strokeBorder(.white.opacity(0.5), lineWidth: isPhoneLayout ? 1.5 : 2))
+        .clipShape(RoundedRectangle(cornerRadius: canvasRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: canvasRadius, style: .continuous)
+                .strokeBorder(LinearGradient(colors: [.white.opacity(0.7), .white.opacity(0.25)], startPoint: .top, endPoint: .bottom),
+                              lineWidth: isPhoneLayout ? 1.5 : 2)
+        )
         .shadow(color: .black.opacity(0.3), radius: isPhoneLayout ? 10 : 18, y: isPhoneLayout ? 5 : 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -533,56 +583,29 @@ struct PlayScreen: View {
     private var pausedVeil: some View {
         ZStack {
             Rectangle().fill(.ultraThinMaterial)
-            VStack(spacing: 16) {
-                Image(systemName: "pause.circle.fill")
-                    .font(.system(size: 72))
+            VStack(spacing: Device.s(18, phone: 12)) {
+                Button {
+                    SoundEngine.shared.ui(.glass, midi: 79, gain: 0.3)
+                    Haptics.tap()
+                    setPaused(false)
+                } label: {
+                    IconOrb(symbol: "play.fill", colors: activity.colors, size: Device.s(120, phone: 88))
+                }
+                .buttonStyle(SoftPressStyle(scale: 0.92))
+                .accessibilityLabel("Keep playing")
+                Text("Paused")
+                    .font(.rounded(30, .heavy))
                     .foregroundStyle(.white)
-                Text("Paused").font(.rounded(34, .heavy)).foregroundStyle(.white)
-                Button { setPaused(false) } label: {
-                    Label("Keep playing", systemImage: "play.fill")
-                }
-                .buttonStyle(JellyButtonStyle(colors: activity.colors))
+                    .shadow(color: .black.opacity(0.2), radius: 4, y: 2)
             }
         }
     }
 
-    // MARK: Communication row
-
-    private var communicationRow: some View {
-        HStack(spacing: 12) {
-            let large = app.haven.settings.largeCards
-            ForEach(app.haven.quickCards.prefix(4), id: \.self) { id in
-                if let p = app.haven.phrase(id) {
-                    PhraseCard(phrase: p, compact: !large) { say(p) }
-                }
-            }
-            Spacer(minLength: 8)
-            VStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    Button { open(.voice) } label: {
-                        Label("My Voice", systemImage: "bubble.left.and.text.bubble.right.fill")
-                    }
-                    .buttonStyle(JellyButtonStyle(colors: [Color(hex: 0xFF5C9A), Color(hex: 0xB45CFF)], radius: 20))
-                    Button { open(.rest) } label: {
-                        Label("Break", systemImage: "moon.stars.fill")
-                    }
-                    .buttonStyle(JellyButtonStyle(colors: [Color(hex: 0x4FC3FF), Color(hex: 0x5B6CFF)], radius: 20))
-                }
-                HStack(spacing: 8) {
-                    Button { allDone() } label: {
-                        Label("All done", systemImage: "checkmark.circle.fill")
-                    }
-                    .buttonStyle(JellyButtonStyle(colors: [Color(hex: 0x3EE6B5), Color(hex: 0x1FA67A)], radius: 20))
-                    CaregiverButton(compact: true) {
-                        setPaused(true)
-                        showCaregiver = true
-                    }
-                }
-            }
-        }
-    }
+    // MARK: Messages and overlays
 
     private func say(_ p: Phrase) {
+        SoundEngine.shared.ui(.bell, midi: 79, gain: 0.2)
+        Haptics.tap()
         if app.haven.settings.speech { Speaker.shared.say(p.text) }
         switch p.id {
         case "break":
@@ -644,6 +667,79 @@ struct PlayScreen: View {
     }
 }
 
+// MARK: - Chrome buttons
+
+/// A quick communication card in the dock: a colored orb, with its words when there is room.
+struct PlayPhraseButton: View {
+    let phrase: Phrase
+    var showText: Bool
+    var size: CGFloat
+    let action: () -> Void
+
+    private var color: Color { Palette.rainbow[abs(phrase.colorIndex) % Palette.rainbow.count] }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                IconOrb(symbol: phrase.symbol, colors: [color, color.mix(with: .black, by: 0.15)], size: size, glow: false)
+                if showText {
+                    Text(phrase.text)
+                        .font(.rounded(17, .heavy))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.trailing, 14)
+                }
+            }
+            .background(Capsule().fill(Color.white.opacity(showText ? 0.14 : 0)))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(SoftPressStyle(scale: 0.92))
+        .accessibilityLabel(phrase.text)
+    }
+}
+
+/// My Voice, Break and All done: bright gradient capsules, round when there is no room for words.
+struct PlayCommButton: View {
+    var title: String
+    var symbol: String
+    var colors: [Color]
+    var showText: Bool
+    var size: CGFloat
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .font(.system(size: size * 0.4, weight: .bold))
+                if showText {
+                    Text(title)
+                        .font(.rounded(19, .heavy))
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+            }
+            .foregroundStyle(.white)
+            .shadow(color: .black.opacity(0.18), radius: 1.5, y: 1)
+            .padding(.horizontal, showText ? 18 : 0)
+            .frame(minWidth: size, minHeight: size)
+            .background(Capsule().fill(LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)))
+            .overlay(
+                Capsule()
+                    .fill(LinearGradient(colors: [.white.opacity(0.4), .clear], startPoint: .top, endPoint: .center))
+                    .padding(2)
+                    .allowsHitTesting(false)
+            )
+            .overlay(Capsule().strokeBorder(.white.opacity(0.55), lineWidth: 1.5))
+            .shadow(color: (colors.first ?? .black).opacity(0.4), radius: 5, y: 2)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(SoftPressStyle(scale: 0.9))
+        .accessibilityLabel(title)
+    }
+}
+
 // MARK: - Choice chip
 
 struct ChoiceChip: View {
@@ -654,22 +750,21 @@ struct ChoiceChip: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 10) {
-                Image(systemName: choice.symbol)
-                    .font(.system(size: 22, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 44, height: 44)
-                    .background(Circle().fill(LinearGradient(colors: choice.colors, startPoint: .topLeading, endPoint: .bottomTrailing)))
-                    .shadow(color: (choice.colors.first ?? .clear).opacity(selected ? 0.9 : 0.3), radius: selected ? 10 : 3)
+                IconOrb(symbol: choice.symbol, colors: choice.colors, size: 46, glow: selected)
                 Text(choice.title)
                     .font(.rounded(17, .bold))
                     .foregroundStyle(selected ? Palette.ink : .white)
+                    .lineLimit(1)
+                    .fixedSize()
             }
-            .padding(.leading, 6)
+            .padding(.leading, 5)
             .padding(.trailing, 16)
-            .padding(.vertical, 6)
-            .background(Capsule().fill(selected ? Color.white : Color.white.opacity(0.18)))
-            .overlay(Capsule().strokeBorder(.white.opacity(selected ? 0 : 0.45), lineWidth: 1.5))
-            .scaleEffect(selected ? 1.04 : 1)
+            .padding(.vertical, 5)
+            .background(Capsule().fill(selected ? Color.white : Color.white.opacity(0.14)))
+            .overlay(Capsule().strokeBorder(.white.opacity(selected ? 0 : 0.4), lineWidth: 1.5))
+            .shadow(color: selected ? (choice.colors.first ?? .clear).opacity(0.6) : .clear, radius: 10, y: 3)
+            .scaleEffect(selected ? 1.03 : 1)
+            .animation(.spring(response: 0.35, dampingFraction: 0.7), value: selected)
         }
         .buttonStyle(TileButtonStyle())
         .accessibilityLabel(choice.title)

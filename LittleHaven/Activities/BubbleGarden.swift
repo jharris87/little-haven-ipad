@@ -38,6 +38,7 @@ struct BubbleGardenView: View {
             ToolItem(id: "bubbles.clear", title: "Clear", symbol: "sparkles", action: { s.clearAll() }),
             ToolItem(id: "bubbles.add", title: "+ Bubble", symbol: "plus.circle.fill", action: { s.addBubbleFromTool() }),
             ToolItem(id: "bubbles.pop", title: "Pop a bubble", symbol: "burst.fill", action: { s.popOne() }),
+            ToolItem(id: "bubbles.chain", title: "Bubble chain", symbol: "link", action: { s.chainFromTool() }),
         ]
     }
 }
@@ -66,6 +67,9 @@ private struct BubbleItem {
     var attachedTo: Int? = nil     // touch id growing this bubble
     var holdProgress: CGFloat = 0  // 0...1 for giant hold-to-pop
     var heldBy: Int? = nil
+    var chain: Int = 0             // 0 = not part of a bubble chain
+    var chainIndex: Int = 0        // order along its chain
+    var jiggleAt: CGFloat = -100   // sim time of the last squash-and-stretch kick
 }
 
 private enum BubbleTouchKind {
@@ -78,6 +82,17 @@ private struct BubbleTouch {
     var point: CGPoint
     var start: CGFloat
     var toneStep: Int = 0
+    var travel: CGFloat = 0        // distance since the last chain bubble
+    var chain: Int = 0             // chain this finger is blowing (0 = none yet)
+    var chainCount: Int = 0
+}
+
+/// A chain bubble waiting to pop in a cascade.
+private struct BubblePending {
+    var id: Int
+    var at: CGFloat
+    var step: Int
+    var last: Bool
 }
 
 private struct BubbleDrop {
@@ -155,9 +170,13 @@ private final class BubbleSim {
     private var motes: [BubbleMote] = []
     private var clouds: [BubbleCloud] = []
 
+    private var pending: [BubblePending] = []
+    private var nextChain: Int = 1
+
     private let throttle = Throttle()
     private let popStreak = SoundStreak(window: 1.3)
-    private let maxBubbles: Int = 30
+    private let maxBubbles: Int = 44
+    private let maxChainLength: Int = 14
     private let maxDrops: Int = 320
     private let maxFlashes: Int = 24
     private let tau: CGFloat = CGFloat.pi * 2
@@ -170,6 +189,7 @@ private final class BubbleSim {
         drops.removeAll()
         flashes.removeAll()
         touches.removeAll()
+        pending.removeAll()
         spawnTimer = 0.6
         needsSeed = true
     }
@@ -192,8 +212,12 @@ private final class BubbleSim {
         }
         bubbles.removeAll()
         touches.removeAll()
+        pending.removeAll()
         spawnTimer = 1.2
     }
+
+    /// Pushes and nudges still happen with reduced motion, just much smaller.
+    private var motionFloor: CGFloat { motion > 0 ? 1 : 0.25 }
 
     private var maxRadius: CGFloat {
         let unit: CGFloat = min(size.width, size.height)
@@ -314,6 +338,7 @@ private final class BubbleSim {
 
         stepSpawning(dt)
         stepTouches(dt)
+        stepPending()
         stepBubbles(dt)
         stepParticles(dt)
         stepMotes(dt)
@@ -391,6 +416,32 @@ private final class BubbleSim {
                 }
             case .none:
                 break
+            }
+        }
+    }
+
+    /// Pops chain bubbles whose turn in the cascade has come, each one a step higher.
+    private func stepPending() {
+        if pending.isEmpty { return }
+        var k: Int = 0
+        while k < pending.count {
+            let p: BubblePending = pending[k]
+            if p.at > t {
+                k += 1
+                continue
+            }
+            pending.remove(at: k)
+            guard let i = bubbles.firstIndex(where: { $0.id == p.id }) else { continue }
+            let pos: CGPoint = bubbles[i].pos
+            pop(index: i, sound: false)
+            let pan: CGFloat = panFor(pos)
+            let midi: Int = Music.pentatonicStep(min(p.step, 12) + 2, base: 72)
+            let engine = SoundEngine.shared
+            engine.play(.plink, freq: Music.freq(midi), gain: 0.2, pan: pan)
+            engine.play(.sparkle, freq: Music.freq(midi + 12), gain: 0.06, pan: -pan * 0.5)
+            if p.last {
+                engine.playLater(0.06, .shimmer, freq: Music.freq(midi + 12), gain: 0.09, pan: pan * 0.5)
+                engine.playLater(0.1, .kalimba, freq: Music.freq(Music.pentatonicShift(midi, by: 2)), gain: 0.16, pan: -pan * 0.4)
             }
         }
     }
@@ -532,6 +583,35 @@ private final class BubbleSim {
             touches[tid] = updated
         }
 
+        // Popping one bubble of a chain sets off the whole chain, outward from here, like a rising scale.
+        if b.chain != 0 {
+            var order: [(id: Int, gap: Int)] = []
+            for j in bubbles.indices where bubbles[j].chain == b.chain {
+                let gap: Int = abs(bubbles[j].chainIndex - b.chainIndex)
+                order.append((id: bubbles[j].id, gap: gap))
+                bubbles[j].chain = 0
+            }
+            order.sort { $0.gap < $1.gap }
+            for (k, item) in order.enumerated() {
+                let delay: CGFloat = 0.07 * CGFloat(item.gap)
+                pending.append(BubblePending(id: item.id, at: t + delay, step: k + 1,
+                                             last: k == order.count - 1))
+            }
+        }
+
+        // A soft shock wave nudges neighbours, which squash and stretch.
+        for j in bubbles.indices {
+            if bubbles[j].attachedTo != nil { continue }
+            let d: CGPoint = bubbles[j].pos - b.pos
+            let dist: CGFloat = d.length
+            let range: CGFloat = (b.radius + bubbles[j].radius) * 1.8
+            if dist < range && dist > 0.5 {
+                let k: CGFloat = 1 - dist / range
+                bubbles[j].vel += d * (1 / dist) * (90 * k * motionFloor)
+                bubbles[j].jiggleAt = t
+            }
+        }
+
         addFlash(at: b.pos, radius: b.radius, hue: b.hue)
         let count: Int = clamp(Int(b.radius / 3), 10, 30)
         let speedScale: CGFloat = (b.radius / 60).squareRoot()
@@ -589,6 +669,43 @@ private final class BubbleSim {
         SoundEngine.shared.play(.plink, freq: Music.freq(midi - 12), gain: 0.16, pan: panFor(p))
     }
 
+    /// Blows a gentle arc of linked bubbles across the middle, for anyone who prefers not to drag.
+    func chainFromTool() {
+        guard size.width > 1 else { return }
+        let w: CGFloat = size.width
+        let h: CGFloat = size.height
+        let count: Int = 9
+        var tr = BubbleTouch(kind: .none, bubbleID: -1, point: .zero, start: t)
+        let y0: CGFloat = h * rand(0.45, 0.6)
+        for k in 0..<count {
+            let u: CGFloat = CGFloat(k) / CGFloat(count - 1)
+            let x: CGFloat = w * (0.15 + 0.7 * u)
+            let y: CGFloat = y0 - sin(u * CGFloat.pi) * h * 0.12
+            let p = CGPoint(x: x, y: y)
+            // The bubbles appear together; their notes are spread out like a rising run.
+            blowChainBubbleQuiet(&tr, at: p, delay: Double(k) * 0.07)
+        }
+    }
+
+    private func blowChainBubbleQuiet(_ tr: inout BubbleTouch, at p: CGPoint, delay: Double) {
+        if tr.chain == 0 {
+            tr.chain = nextChain
+            nextChain += 1
+        }
+        let unit: CGFloat = min(size.width, size.height)
+        let r: CGFloat = unit * rand(0.024, 0.034)
+        let id: Int = spawnBubble(at: p, radius: r)
+        if let i = bubbles.firstIndex(where: { $0.id == id }) {
+            bubbles[i].chain = tr.chain
+            bubbles[i].chainIndex = tr.chainCount
+            bubbles[i].appear = 0
+            bubbles[i].jiggleAt = t + CGFloat(delay)
+        }
+        tr.chainCount += 1
+        let midi: Int = Music.pentatonicStep(min(tr.chainCount, 12), base: 67)
+        SoundEngine.shared.playLater(delay, .plink, freq: Music.freq(midi), gain: 0.13, pan: panFor(p))
+    }
+
     func popOne() {
         var candidates: [Int] = []
         for i in bubbles.indices {
@@ -599,6 +716,31 @@ private final class BubbleSim {
         }
         guard let pick = candidates.randomElement() else { return }
         pop(index: pick, sound: true)
+    }
+
+    /// Adds the next bubble of the chain a finger is blowing, with a note that climbs as the chain grows.
+    private func blowChainBubble(_ tr: inout BubbleTouch, at p: CGPoint) {
+        if tr.chain == 0 {
+            tr.chain = nextChain
+            nextChain += 1
+        }
+        let unit: CGFloat = min(size.width, size.height)
+        let r: CGFloat = unit * rand(0.022, 0.032)
+        let id: Int = spawnBubble(at: CGPoint(x: p.x, y: p.y - r), radius: r)
+        if let i = bubbles.firstIndex(where: { $0.id == id }) {
+            bubbles[i].chain = tr.chain
+            bubbles[i].chainIndex = tr.chainCount
+            bubbles[i].vel = CGPoint(x: rand(-10, 10), y: -12 * motion)
+            bubbles[i].jiggleAt = t
+        }
+        tr.chainCount += 1
+        let pan: CGFloat = panFor(p)
+        let midi: Int = Music.pentatonicStep(min(tr.chainCount, 12), base: 67)
+        let engine = SoundEngine.shared
+        engine.play(.plink, freq: Music.freq(midi), gain: 0.14, pan: pan)
+        if tr.chainCount % 3 == 0 {
+            engine.play(.sparkle, freq: Music.freq(midi + 12), gain: 0.05, pan: -pan * 0.5)
+        }
     }
 
     // MARK: Touch
@@ -612,6 +754,7 @@ private final class BubbleSim {
             if let i = hitBubble(e.point) {
                 if mode == .giant {
                     bubbles[i].heldBy = e.id
+                    bubbles[i].jiggleAt = t
                     touches[e.id] = BubbleTouch(kind: .hold, bubbleID: bubbles[i].id, point: e.point, start: t)
                     addFlash(at: e.point, radius: 18, hue: bubbles[i].hue)
                     if throttle.allow("bubbles.holdStart", gap: 0.15) {
@@ -659,7 +802,17 @@ private final class BubbleSim {
             }
         case .moved:
             guard var tr = touches[e.id] else { return }
+            let moved: CGFloat = e.point.distance(to: tr.point)
             tr.point = e.point
+            if tr.kind == .none && tr.chainCount < maxChainLength {
+                // Dragging through open air blows a linked chain of little bubbles.
+                tr.travel += moved
+                let spacing: CGFloat = max(22, min(size.width, size.height) * 0.055)
+                if tr.travel >= spacing {
+                    tr.travel = 0
+                    blowChainBubble(&tr, at: e.point)
+                }
+            }
             if tr.kind == .hold {
                 if let i = bubbles.firstIndex(where: { $0.id == tr.bubbleID }) {
                     let d: CGFloat = bubbles[i].pos.distance(to: e.point)
@@ -706,6 +859,7 @@ private final class BubbleSim {
         drawBlades(&gc, size: size, front: true)
         drawMotes(&gc)
         drawBubbleGlow(&gc)
+        drawChainThreads(&gc)
         for b in bubbles { drawBubble(&gc, b) }
         drawHoldRings(&gc)
         drawWands(&gc)
@@ -718,13 +872,32 @@ private final class BubbleSim {
     private func drawSky(_ gc: inout GraphicsContext, size: CGSize) {
         let rect = CGRect(origin: .zero, size: size)
         let sky = Gradient(stops: [
-            .init(color: Color(hex: 0x8CCBFF), location: 0),
-            .init(color: Color(hex: 0xB9B4FF), location: 0.38),
-            .init(color: Color(hex: 0xF4B8E4), location: 0.72),
-            .init(color: Color(hex: 0xFFD9E8), location: 1),
+            .init(color: Color(hex: 0x6CBEFF), location: 0),
+            .init(color: Color(hex: 0xA7A0FF), location: 0.38),
+            .init(color: Color(hex: 0xFFA6DD), location: 0.72),
+            .init(color: Color(hex: 0xFFD6E6), location: 1),
         ])
         gc.fill(Path(rect), with: .linearGradient(sky, startPoint: .zero,
                                                   endPoint: CGPoint(x: size.width * 0.2, y: size.height)))
+
+        // A soft rainbow arcing behind the hills, breathing very slowly.
+        let arcC = CGPoint(x: size.width * 0.42, y: size.height * 0.95)
+        let arcR: CGFloat = max(size.width, size.height) * 0.62
+        let bands: [Double] = [0.98, 0.07, 0.15, 0.33, 0.55, 0.72]
+        let bandW: CGFloat = arcR * 0.028
+        let breathe: Double = 0.75 + 0.25 * Double(sin(amb * 0.2))
+        let arcOp: Double = (gentleColors ? 0.07 : 0.13) * breathe
+        var rb = gc
+        rb.blendMode = .plusLighter
+        rb.drawLayer { l in
+            l.addFilter(.blur(radius: 6))
+            for (k, hue) in bands.enumerated() {
+                let rr: CGFloat = arcR - CGFloat(k) * bandW
+                var arc = Path()
+                arc.addArc(center: arcC, radius: rr, startAngle: .degrees(195), endAngle: .degrees(345), clockwise: false)
+                l.stroke(arc, with: .color(Color.hue(hue, s: 0.8, b: 1, opacity: arcOp)), lineWidth: bandW * 1.1)
+            }
+        }
 
         let sun = CGPoint(x: size.width * 0.8, y: size.height * 0.17)
         let big: CGFloat = max(size.width, size.height)
@@ -839,7 +1012,7 @@ private final class BubbleSim {
             let leafTf = CGAffineTransform(translationX: leafC.x, y: leafC.y).rotated(by: -0.6)
             gc.fill(leaf.applying(leafTf), with: .color(Color(hex: 0x56B88A)))
 
-            let sat: Double = gentleColors ? 0.35 : 0.55
+            let sat: Double = gentleColors ? 0.35 : 0.7
             let petalColor: Color = Color.hue(f.hue, s: sat, b: 1)
             let rot: CGFloat = f.phase + amb * 0.05
             let petals: Path = Shapes.flower(center: head, radius: f.radius, petals: f.petals, rotation: rot)
@@ -865,14 +1038,27 @@ private final class BubbleSim {
     private func bubbleWobble(_ b: BubbleItem) -> (sx: CGFloat, sy: CGFloat) {
         var w: CGFloat = 0.035 * sin(t * 2.6 + b.phase) * motion
         if b.attachedTo != nil { w += 0.025 * sin(t * 6 + b.phase) }
+        // Squash and stretch after a kick (a nearby pop, a hold, a new chain bubble), settling quickly.
+        let jt: CGFloat = t - b.jiggleAt
+        if jt >= 0 && jt < 1.2 {
+            let decay: CGFloat = CGFloat(exp(Double(-jt) * 4.5))
+            let amp: CGFloat = motion > 0 ? 0.11 : 0.03
+            w += amp * decay * sin(jt * 21)
+        }
+        // A held giant bubble trembles a little more as it gets ready to pop.
+        if b.holdProgress > 0.01 {
+            w += 0.04 * b.holdProgress * sin(t * 17 + b.phase)
+        }
         return (1 + w, 1 - w)
     }
 
     private func bubbleScale(_ b: BubbleItem) -> CGFloat {
         if motion == 0 { return 1 }
         let a: CGFloat = clamp(b.appear, 0, 1)
-        let e: CGFloat = 1 - (1 - a) * (1 - a)
-        return 0.6 + 0.4 * e
+        // Elastic arrival: grows in, overshoots a touch, then settles.
+        let inv: CGFloat = 1 - a
+        let wobble: CGFloat = cos(a * 9.5)
+        return 1 - 0.4 * inv * inv * wobble
     }
 
     private func bubbleShape(_ b: BubbleItem) -> Path {
@@ -909,6 +1095,32 @@ private final class BubbleSim {
         }
     }
 
+    /// Shimmering threads of light linking the bubbles of each chain.
+    private func drawChainThreads(_ gc: inout GraphicsContext) {
+        let n: Int = bubbles.count
+        if n < 2 { return }
+        var g = gc
+        g.blendMode = .plusLighter
+        for i in 0..<(n - 1) {
+            let a = bubbles[i]
+            if a.chain == 0 { continue }
+            var j: Int = i + 1
+            while j < n && bubbles[j].chain != a.chain { j += 1 }
+            if j >= n { continue }
+            let b = bubbles[j]
+            let mid = CGPoint(x: (a.pos.x + b.pos.x) * 0.5, y: (a.pos.y + b.pos.y) * 0.5)
+            let sag: CGFloat = sin(t * 1.7 + CGFloat(a.chainIndex)) * 6 * motion + 4
+            var path = Path()
+            path.move(to: a.pos)
+            path.addQuadCurve(to: b.pos, control: CGPoint(x: mid.x, y: mid.y + sag))
+            let op: Double = 0.4 * Double(min(a.appear, b.appear))
+            let grad = Gradient(colors: [Color.hue(a.hue, s: 0.6, b: 1, opacity: op),
+                                         Color.hue(b.hue, s: 0.6, b: 1, opacity: op)])
+            g.stroke(path, with: .linearGradient(grad, startPoint: a.pos, endPoint: b.pos),
+                     style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [3, 6]))
+        }
+    }
+
     private func drawBubble(_ gc: inout GraphicsContext, _ b: BubbleItem) {
         let shape: Path = bubbleShape(b)
         let r: CGFloat = b.radius * bubbleScale(b)
@@ -924,6 +1136,24 @@ private final class BubbleSim {
             .init(color: outer, location: 1),
         ])
         gc.fill(shape, with: .radialGradient(body, center: b.pos, startRadius: 0, endRadius: r))
+
+        // Rainbow soap film: a swirl of colour that slowly flows around inside the bubble.
+        var film = gc
+        film.blendMode = .screen
+        film.clip(to: shape)
+        let swirlA: CGFloat = t * 0.45 * motion + b.phase
+        let swirlC = CGPoint(x: b.pos.x + cos(swirlA) * r * 0.32, y: b.pos.y + sin(swirlA * 0.8) * r * 0.26)
+        let filmOp: Double = (gentleColors ? 0.12 : 0.22) * alpha
+        let filmGrad: Gradient = rainbow(b.hue + Double(t) * 0.02, sat: sat + 0.15, opacity: filmOp)
+        let filmAngle: Angle = .radians(Double(b.spin * -1.6))
+        film.fill(shape, with: .conicGradient(filmGrad, center: swirlC, angle: filmAngle))
+        // A brighter oily band near the bottom, where real soap film pools and thickens.
+        let bandRect = CGRect(x: b.pos.x - r, y: b.pos.y + r * 0.25, width: r * 2, height: r * 0.9)
+        let band = Gradient(colors: [Color.hue(b.hue + 0.5, s: sat + 0.2, b: 1, opacity: 0),
+                                     Color.hue(b.hue + 0.6, s: sat + 0.2, b: 1, opacity: 0.22 * alpha)])
+        film.fill(Path(ellipseIn: bandRect), with: .linearGradient(band,
+                                                                   startPoint: CGPoint(x: b.pos.x, y: b.pos.y + r * 0.25),
+                                                                   endPoint: CGPoint(x: b.pos.x, y: b.pos.y + r)))
 
         // Iridescent rim.
         let rimGrad: Gradient = rainbow(b.hue, sat: sat + 0.2, opacity: 0.85 * alpha)

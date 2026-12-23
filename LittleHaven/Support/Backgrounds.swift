@@ -8,8 +8,14 @@ struct AuroraBackground: View {
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: still)) { tl in
             let t = still ? 0 : tl.date.timeIntervalSinceReferenceDate
-            MeshGradient(width: 3, height: 3, points: points(t), colors: meshColors)
-                .ignoresSafeArea()
+            ZStack {
+                MeshGradient(width: 3, height: 3, points: points(t), colors: meshColors)
+                // A slow, soft pool of light drifting across, so the sky never feels flat.
+                RadialGradient(colors: [Color.white.opacity(0.16), Color.clear],
+                               center: glowCenter(t), startRadius: 0, endRadius: 520)
+                    .blendMode(.plusLighter)
+            }
+            .ignoresSafeArea()
         }
     }
 
@@ -19,6 +25,10 @@ struct AuroraBackground: View {
         return [at(0), at(1), at(2),
                 at(3), at(1), at(0),
                 at(2), at(3), at(1)]
+    }
+
+    private func glowCenter(_ t: Double) -> UnitPoint {
+        UnitPoint(x: 0.5 + sin(t * 0.07) * 0.35, y: 0.35 + cos(t * 0.05) * 0.25)
     }
 
     private func points(_ t: Double) -> [SIMD2<Float>] {
@@ -75,5 +85,106 @@ struct SparkleField: View {
                 }
             }
         }
+    }
+}
+
+/// Big, soft, out-of-focus circles of colored light that drift very slowly. Soothing to watch.
+struct BokehField: View {
+    var colors: [Color] = [Color(hex: 0xFFB3E6), Color(hex: 0x9EDCFF), Color(hex: 0xFFE7A8), Color(hex: 0xB8F2C9)]
+    var count = 14
+    var still = false
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: still)) { tl in
+            let t = still ? 40 : tl.date.timeIntervalSinceReferenceDate
+            Canvas { gc, size in
+                BokehField.paint(&gc, size: size, t: t, colors: colors, count: count)
+            }
+        }
+        .allowsHitTesting(false)
+        .ignoresSafeArea()
+    }
+
+    /// A stable 0...1 value for index `i` and salt `k`, so the field looks the same each launch.
+    static func seed(_ i: Int, _ k: Double) -> Double {
+        let v = sin(Double(i) * 12.9898 + k * 78.233) * 43758.5453
+        return v - floor(v)
+    }
+
+    static func paint(_ gc: inout GraphicsContext, size: CGSize, t: Double, colors: [Color], count: Int) {
+        guard !colors.isEmpty, size.width > 0, size.height > 0 else { return }
+        gc.blendMode = .plusLighter
+        let unit = max(size.width, size.height)
+        for i in 0..<count {
+            let sx = seed(i, 1), sy = seed(i, 2), sr = seed(i, 3), sp = seed(i, 4)
+            let speed = 0.015 + sp * 0.03
+            let x = (sx + sin(t * speed + sp * 6) * 0.12) * Double(size.width)
+            let y = (sy + cos(t * speed * 0.8 + sx * 6) * 0.1) * Double(size.height)
+            let r = CGFloat(0.06 + sr * 0.12) * unit
+            let pulse = 0.75 + 0.25 * sin(t * (0.2 + sp * 0.3) + sx * 6)
+            let c = colors[i % colors.count]
+            let p = CGPoint(x: x, y: y)
+            gc.fill(Shapes.circle(p, r),
+                    with: .radialGradient(Gradient(colors: [c.opacity(0.32 * pulse), c.opacity(0.1 * pulse), c.opacity(0)]),
+                                          center: p, startRadius: 0, endRadius: r))
+        }
+    }
+}
+
+/// Gentle translucent waves rolling along the bottom of the screen.
+struct LightWaves: View {
+    var colors: [Color] = [Color.white.opacity(0.16), Color.white.opacity(0.1), Color.white.opacity(0.07)]
+    var height: CGFloat = 0.32
+    var still = false
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: still)) { tl in
+            let t = still ? 3 : tl.date.timeIntervalSinceReferenceDate
+            Canvas { gc, size in
+                LightWaves.paint(&gc, size: size, t: t, colors: colors, height: height)
+            }
+        }
+        .allowsHitTesting(false)
+        .ignoresSafeArea()
+    }
+
+    static func paint(_ gc: inout GraphicsContext, size: CGSize, t: Double, colors: [Color], height: CGFloat) {
+        guard size.width > 0 else { return }
+        for (i, c) in colors.enumerated() {
+            let fi = Double(i)
+            let baseY = size.height * (1 - height + CGFloat(fi) * height * 0.22)
+            let amp = size.height * 0.025 * CGFloat(1 + fi * 0.4)
+            var path = Path()
+            path.move(to: CGPoint(x: 0, y: size.height))
+            let steps = 48
+            for s in 0...steps {
+                let u = Double(s) / Double(steps)
+                let freq: Double = 2 * Double.pi * (1.2 + fi * 0.35)
+                let drift: Double = t * (0.35 + fi * 0.12) + fi * 1.7
+                let wave: Double = sin(u * freq + drift)
+                let y = baseY + amp * CGFloat(wave)
+                path.addLine(to: CGPoint(x: CGFloat(u) * size.width, y: y))
+            }
+            path.addLine(to: CGPoint(x: size.width, y: size.height))
+            path.closeSubpath()
+            gc.fill(path, with: .color(c))
+        }
+    }
+}
+
+/// The full layered home sky: flowing aurora, drifting bokeh, rolling light waves and sparkles.
+struct HavenBackdrop: View {
+    var colors: [Color]
+    var still = false
+    var sparkles = 30
+
+    var body: some View {
+        ZStack {
+            AuroraBackground(colors: colors, still: still)
+            BokehField(still: still)
+            LightWaves(still: still)
+            SparkleField(count: sparkles, still: still)
+        }
+        .ignoresSafeArea()
     }
 }

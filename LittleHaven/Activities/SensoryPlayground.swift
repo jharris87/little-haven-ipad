@@ -65,6 +65,15 @@ struct SensoryPlaygroundView: View {
                                   action: { s.gesture() }))
         }
 
+        if mat == .paint || mat == .floaters {
+            items.append(ToolItem(id: "playground.glow", title: "Glow in the dark", symbol: "moon.stars.fill",
+                                  isOn: { s.glow },
+                                  action: {
+                                      s.glow.toggle()
+                                      c.bumpTools()
+                                  }))
+        }
+
         if mat == .paint {
             items.append(ToolItem(id: "playground.paint.rainbow", title: "Rainbow", symbol: "rainbow",
                                   color: nil,
@@ -113,6 +122,13 @@ fileprivate struct SPGFinger {
     var travel: CGFloat = 0
     var hue: Double = 0
     var grabs: [SPGGrab] = []
+    var born: CGFloat = 0             // sim time when the finger landed
+    var origin: CGPoint = .zero       // where the finger landed
+    var scoop: CGFloat = 0            // sand: seconds spent gathering a heap
+    var wand: Bool = false            // bubbles: blowing a new bubble
+    var blow: CGFloat = 0             // bubbles: radius of the bubble being blown
+    var blowStep: Int = 0             // bubbles: notes played so far while blowing
+    var level: Int = 0                // slime: stretch level last felt
 }
 
 fileprivate struct SPGRing {
@@ -196,6 +212,8 @@ fileprivate struct SPGFloater {
     var heldBy: Int?
     var grabOffset: CGPoint
     var colorIndex: Int
+    var squash: CGFloat = 0
+    var squashX: Bool = false
 }
 
 // MARK: - Simulation
@@ -204,11 +222,13 @@ fileprivate final class SPGSim {
     static let paintNames: [String] = ["Cherry", "Orange", "Sunshine", "Leaf", "Sky", "Blue", "Violet", "Pink"]
 
     static let sandColors: [Color] = [
-        Color(hex: 0xFFB3C7), Color(hex: 0xFFC9A3), Color(hex: 0xCDB8FF), Color(hex: 0xA9EFD0), Color(hex: 0xFFE79A),
+        Color(hex: 0xFFA6C1), Color(hex: 0xFFBE8F), Color(hex: 0xC4ADFF), Color(hex: 0x95EFC8), Color(hex: 0xFFE27A),
     ]
     static let sandDeep: [Color] = [
-        Color(hex: 0xF08AA6), Color(hex: 0xF4A57A), Color(hex: 0xA996F0), Color(hex: 0x74D9AE), Color(hex: 0xF2CB5E),
+        Color(hex: 0xEC7499), Color(hex: 0xF09460), Color(hex: 0x9A82F0), Color(hex: 0x5ED6A0), Color(hex: 0xF0C24A),
     ]
+    /// The little tune that repeated touches walk along (pentatonic steps).
+    static let contour: [Int] = [0, 2, 1, 3, 2, 4, 3, 5, 4, 7]
 
     static let waterColors: [Color] = [
         Color.hue(0.50, s: 0.75, b: 1), Color.hue(0.55, s: 0.75, b: 1), Color.hue(0.60, s: 0.75, b: 1),
@@ -242,6 +262,11 @@ fileprivate final class SPGSim {
     var motion: CGFloat = 1
     let throttle = Throttle()
     let popStreak = SoundStreak(window: 1.3)
+    let tapStreak = SoundStreak(window: 1.5)
+    var unit: CGFloat = 1             // size scale from the canvas (1 = a typical iPad)
+    var glow: Bool = false            // glow-in-the-dark look for paint and floaters
+    var slimeHue: Double = 0.24
+    var risers: [SPGSpark] = []       // water: little air bubbles rising
 
     var fingers: [Int: SPGFinger] = [:]
     var rings: [SPGRing] = []
@@ -292,6 +317,19 @@ fileprivate final class SPGSim {
         return Music.freq(Music.pentatonicNote(t01, base: base, octaves: octaves))
     }
 
+    /// The next note of a gentle phrase. Quick repeated touches walk up and down a little tune;
+    /// a pause starts it again from the bottom, so it never becomes a runaway climb.
+    private func phraseMidi(base: Int) -> Int {
+        let n: Int = tapStreak.hit()
+        let c = SPGSim.contour
+        let lift: Int = (n / c.count) % 2 == 0 ? 0 : 2
+        return Music.pentatonicStep(c[n % c.count] + lift, base: base)
+    }
+
+    private func feel(_ key: String, gap: TimeInterval) {
+        if throttle.allow("haptic." + key, gap: gap) { Haptics.tap() }
+    }
+
     /// A background bed that suits each material.
     private func applyAmbience() {
         let beds: [AmbienceKind: Float]
@@ -312,6 +350,7 @@ fileprivate final class SPGSim {
         fingers.removeAll()
         rings.removeAll()
         sparks.removeAll()
+        risers.removeAll()
         needsLayout = true
     }
 
@@ -374,7 +413,9 @@ fileprivate final class SPGSim {
         motes.removeAll()
         rings.removeAll()
         sparks.removeAll()
+        risers.removeAll()
         for k in Array(fingers.keys) { fingers[k]?.grabs = [] }
+        unit = clamp(min(size.width, size.height) / 720, 0.6, 1.4)
 
         switch mat {
         case .sand: layoutSand()
@@ -407,12 +448,14 @@ fileprivate final class SPGSim {
     private func layoutSand() {
         let w = size.width
         let h = size.height
-        makeSpecks(160, rMin: 0.6, rMax: 1.8)
-        let count = 220
-        let inset: CGFloat = 26
+        makeSpecks(260, rMin: 0.6, rMax: 1.9)
+        // Fill the tray at about the same density on every screen.
+        let area: CGFloat = w * h / (3000 * unit * unit)
+        let count: Int = clamp(Int(area), 120, 260)
+        let inset: CGFloat = 26 * unit
         for i in 0..<count {
             let p = CGPoint(x: rnd(inset, w - inset), y: rnd(inset, h - inset))
-            grains.append(SPGGrain(pos: p, vel: .zero, r: rnd(8, 14), color: i % 5))
+            grains.append(SPGGrain(pos: p, vel: .zero, r: rnd(8, 14) * unit, color: i % 5))
         }
         for _ in 0..<24 { separateGrains() }
     }
@@ -458,7 +501,7 @@ fileprivate final class SPGSim {
     private func makeBubble(initial: Bool) -> SPGBubble {
         let w = size.width
         let h = size.height
-        let r = rnd(34, 72)
+        let r = rnd(34, 72) * unit
         let x = rnd(r, max(r, w - r))
         var y: CGFloat
         var appear: CGFloat = 1
@@ -588,7 +631,8 @@ fileprivate final class SPGSim {
 
     private func spawnBurst(at p: CGPoint, colors: [Color], count: Int, speed: CGFloat, gravity: CGFloat, size s: CGFloat) {
         guard !colors.isEmpty else { return }
-        for k in 0..<count {
+        let n: Int = motion > 0 ? count : max(1, count / 3)
+        for k in 0..<n {
             let a = rnd(0, CGFloat.pi * 2)
             let v = rnd(speed * 0.45, speed)
             let dir = CGPoint(x: cos(a), y: sin(a))
@@ -613,6 +657,8 @@ fileprivate final class SPGSim {
             if fingers.count >= SPGSim.maxFingers { return }
             var f = SPGFinger(pos: e.point, prev: e.point, mark: e.point, time: e.time)
             f.hue = Double.random(in: 0..<1)
+            f.born = t
+            f.origin = e.point
             fingers[e.id] = f
             began(id: e.id, p: e.point)
         case .moved:
@@ -639,37 +685,55 @@ fileprivate final class SPGSim {
     }
 
     private func began(id: Int, p: CGPoint) {
+        let px: CGFloat = pan(p.x)
+        let tt: CGFloat = 1 - p.y / max(size.height, 1)
         switch mat {
         case .sand:
-            addRing(p, maxR: 52, life: 0.7, color: Color(hex: 0xFFFFFF).opacity(0.7), width: 3)
-            SoundEngine.shared.play(.grain, freq: Float(rnd(2500, 5000)), gain: 0.35, pan: pan(p.x))
+            addRing(p, maxR: 52 * unit, life: 0.7, color: Color(hex: 0xFFFFFF).opacity(0.7), width: 3)
+            spawnBurst(at: p, colors: [SPGSim.sandColors[Int.random(in: 0..<5)], Color.white], count: 6,
+                       speed: 120 * unit, gravity: 220, size: 3 * unit)
+            SoundEngine.shared.play(.grain, freq: Float(rnd(2500, 5000)), gain: 0.35, pan: px)
             // A soft, longer "pff" underneath: the hand pressing into the sand.
-            SoundEngine.shared.play(.grain, freq: Float(rnd(1100, 1600)), gain: 0.18, pan: pan(p.x), param: 0.22)
+            SoundEngine.shared.play(.grain, freq: Float(rnd(1100, 1600)), gain: 0.18, pan: px, param: 0.22)
+            // ...and a quiet wooden note that walks along a little tune.
+            SoundEngine.shared.play(.marimba, freq: Music.freq(phraseMidi(base: 60)), gain: 0.12, pan: px)
+            feel("sand", gap: 0.08)
         case .water:
-            addRing(p, maxR: 120, life: 1.5, color: Color(hex: 0x9FF2FF), width: 3)
-            addRing(p, maxR: 70, life: 1.1, color: Color(hex: 0xC9B6FF), width: 2)
-            let tt: CGFloat = 1 - p.y / max(size.height, 1)
-            SoundEngine.shared.play(.drop, freq: midiFreq(tt, base: 67), gain: 0.5, pan: pan(p.x))
-            SoundEngine.shared.play(.plink, freq: midiFreq(tt, base: 79, octaves: 1), gain: 0.16, pan: pan(p.x))
-            SoundEngine.shared.play(.fizz, freq: 1500, gain: 0.06, pan: pan(p.x), param: 0.35)
+            addRing(p, maxR: 120 * unit, life: 1.5, color: Color(hex: 0x9FF2FF), width: 3)
+            addRing(p, maxR: 70 * unit, life: 1.1, color: Color(hex: 0xC9B6FF), width: 2)
+            spawnRisers(at: p, count: 7)
+            SoundEngine.shared.play(.drop, freq: midiFreq(tt, base: 67), gain: 0.5, pan: px)
+            SoundEngine.shared.play(.plink, freq: Music.freq(phraseMidi(base: 79)), gain: 0.16, pan: px)
+            SoundEngine.shared.play(.fizz, freq: 1500, gain: 0.06, pan: px, param: 0.35)
+            feel("water", gap: 0.1)
         case .slime:
             slimeGrab(id: id, p: p)
         case .bubbles:
             if !popBubble(at: p) {
-                addRing(p, maxR: 40, life: 0.6, color: Color.white.opacity(0.6), width: 2)
-                let tt: CGFloat = 1 - p.y / max(size.height, 1)
-                SoundEngine.shared.play(.plink, freq: midiFreq(tt, base: 72, octaves: 1), gain: 0.12, pan: pan(p.x))
+                // Empty space: hold to blow a brand new bubble.
+                if var f = fingers[id] {
+                    f.wand = true
+                    f.blow = 0
+                    f.blowStep = 0
+                    fingers[id] = f
+                }
+                addRing(p, maxR: 40 * unit, life: 0.6, color: Color.white.opacity(0.6), width: 2)
+                SoundEngine.shared.play(.plink, freq: midiFreq(tt, base: 72, octaves: 1), gain: 0.12, pan: px)
             }
         case .paint:
             guard var f = fingers[id] else { return }
-            addDab(p, r: 28, finger: &f)
+            addDab(p, r: 28 * unit, finger: &f)
             f.travel = 0
             fingers[id] = f
-            addRing(p, maxR: 46, life: 0.6, color: currentPaintColor(f.hue).opacity(0.6), width: 3)
-            let tt: CGFloat = p.x / max(size.width, 1)
-            SoundEngine.shared.play(.pad, freq: midiFreq(tt, base: 60), gain: 0.22, pan: pan(p.x))
+            let col = currentPaintColor(f.hue)
+            addRing(p, maxR: 46 * unit, life: 0.6, color: col.opacity(0.6), width: 3)
+            spawnBurst(at: p, colors: [col, Color.white], count: 6, speed: 110 * unit, gravity: 0, size: 3 * unit)
+            let xt: CGFloat = p.x / max(size.width, 1)
+            SoundEngine.shared.play(.pad, freq: midiFreq(xt, base: 60), gain: 0.2, pan: px)
+            SoundEngine.shared.play(.kalimba, freq: Music.freq(phraseMidi(base: 72)), gain: 0.14, pan: px)
             // A small wet "dab" of paint on the page.
-            SoundEngine.shared.play(.squish, freq: midiFreq(tt, base: 60, octaves: 1), gain: 0.1, pan: pan(p.x), param: 0.16)
+            SoundEngine.shared.play(.squish, freq: midiFreq(xt, base: 60, octaves: 1), gain: 0.1, pan: px, param: 0.16)
+            feel("paint", gap: 0.1)
         case .floaters:
             floaterPick(id: id, p: p)
         }
@@ -681,7 +745,9 @@ fileprivate final class SPGSim {
         let len = seg.length
         switch mat {
         case .sand:
-            let touched = sandRake(from: from, to: to)
+            // While a heap is being gathered, tiny finger wobbles should not rake it apart.
+            let gathering: Bool = f.scoop > 0.05 && len < 3
+            let touched: Int = gathering ? 0 : sandRake(from: from, to: to)
             f.travel += len
             if f.mark.distance(to: to) > 8 {
                 grooves.append(SPGGroove(a: f.mark, b: to, age: 0))
@@ -692,6 +758,13 @@ fileprivate final class SPGSim {
             if touched > 0 && len > 0.5 && throttle.allow("sand.grain", gap: 0.06) {
                 let g: Float = Float(min(0.45, 0.14 + CGFloat(touched) * 0.015))
                 SoundEngine.shared.play(.grain, freq: Float(rnd(2500, 5000)), gain: g, pan: pan(to.x))
+            }
+            // Raking through grains is felt as a soft, even rhythm.
+            if touched > 3 && len > 0.5 { feel("sand.rake", gap: 0.11) }
+            // Fast strokes kick up a little sparkling dust.
+            if f.vel.length > 400 && throttle.allow("sand.dust", gap: 0.05) {
+                let dustCol: Color = SPGSim.sandColors[Int.random(in: 0..<5)]
+                spawnBurst(at: to, colors: [dustCol, Color.white], count: 3, speed: 90 * unit, gravity: 160, size: 2.4 * unit)
             }
             // The rake's soft swish follows finger speed.
             let sandSpeed: CGFloat = f.vel.length
@@ -710,6 +783,10 @@ fileprivate final class SPGSim {
             }
             fingers[id] = f
             let speed = f.vel.length
+            if speed > 160 && throttle.allow("water.bubbles", gap: 0.09) {
+                spawnRisers(at: to, count: 2)
+            }
+            if speed > 220 { feel("water.swirl", gap: 0.24) }
             if speed > 280 && throttle.allow("water.whoosh", gap: 0.7) {
                 SoundEngine.shared.play(.whoosh, freq: 320, gain: 0.14, pan: pan(to.x), param: 0.9)
             }
@@ -723,6 +800,18 @@ fileprivate final class SPGSim {
                 SoundEngine.shared.play(.plink, freq: midiFreq(tt, base: 72, octaves: 2), gain: g, pan: pan(to.x))
             }
         case .slime:
+            if !f.grabs.isEmpty {
+                // Each new level of stretch is felt and heard as a soft creak, a little higher each time.
+                let lvl: Int = Int(min(slimeStretch(f.grabs), 1.2) * 5)
+                if lvl > f.level {
+                    feel("slime.stretch", gap: 0.08)
+                    if throttle.allow("slime.creak", gap: 0.09) {
+                        let m: Int = Music.pentatonicStep(lvl, base: 55)
+                        SoundEngine.shared.play(.squish, freq: Music.freq(m), gain: 0.08, pan: pan(to.x), param: 0.14)
+                    }
+                }
+                f.level = lvl
+            }
             fingers[id] = f
             if !f.grabs.isEmpty && throttle.allow("slime.move", gap: 0.45) {
                 let st = slimeStretch(f.grabs)
@@ -735,12 +824,12 @@ fileprivate final class SPGSim {
             }
         case .bubbles:
             fingers[id] = f
-            _ = popBubble(at: to)
+            if !f.wand { _ = popBubble(at: to) }
         case .paint:
             if len > 0.01 {
                 let speed = f.vel.length
-                let radius: CGFloat = clamp(30 - speed * 0.008, 14, 30)
-                let spacing: CGFloat = max(5, radius * 0.38)
+                let radius: CGFloat = clamp(30 - speed * 0.008, 14, 30) * unit
+                let spacing: CGFloat = max(4, radius * 0.38)
                 var dist: CGFloat = spacing - f.travel
                 var guardCount = 0
                 while dist <= len && guardCount < 200 {
@@ -787,11 +876,21 @@ fileprivate final class SPGSim {
                 // ...and it settles back with a soft plop.
                 SoundEngine.shared.playLater(Double(d) * 0.7, .drop, freq: midiFreq(0.3, base: 48, octaves: 1),
                                              gain: Float(0.12 + 0.12 * s1), pan: pan(f.pos.x))
+                Haptics.tap()
+                slimeHue += 0.015
+                // A quick poke (no real stretch) leaves a new little air bubble inside.
+                if st < 0.12 && t - f.born < 0.35 {
+                    slimePoke(at: f.pos)
+                }
             }
         case .sand:
-            if throttle.allow("sand.lift", gap: 0.12) {
+            if f.scoop > 0.4 {
+                sandBurst(at: f.pos, strength: min(f.scoop, 2.5))
+            } else if throttle.allow("sand.lift", gap: 0.12) {
                 SoundEngine.shared.play(.grain, freq: Float(rnd(3000, 4500)), gain: 0.12, pan: pan(f.pos.x), param: 0.2)
             }
+        case .bubbles:
+            if f.wand { releaseWand(id: id) }
         case .water:
             if throttle.allow("water.lift", gap: 0.12) {
                 let tt: CGFloat = 1 - f.pos.y / max(size.height, 1)
@@ -821,9 +920,98 @@ fileprivate final class SPGSim {
                 floaters[i].spin = clamp(v.x * 0.004, -4, 4)
                 floaters[i].heldBy = nil
             }
-        default:
-            break
         }
+    }
+
+    /// Letting go of a heap of gathered sand: it bursts outward in a sparkling puff.
+    private func sandBurst(at p: CGPoint, strength: CGFloat) {
+        let reach: CGFloat = 150 * unit
+        let power: CGFloat = 380 + 120 * strength
+        for i in grains.indices {
+            let off = grains[i].pos - p
+            let d: CGFloat = off.length
+            if d < reach && d > 0.5 {
+                let fall: CGFloat = 1 - d / reach
+                grains[i].vel = grains[i].vel + off * (power * fall / d)
+            }
+        }
+        let cols: [Color] = SPGSim.sandColors + [Color.white]
+        spawnBurst(at: p, colors: cols, count: 18, speed: 260 * unit, gravity: 120, size: 4 * unit)
+        addRing(p, maxR: 130 * unit, life: 0.8, color: Color.white.opacity(0.85), width: 3)
+        addRing(p, maxR: 80 * unit, life: 0.6, color: SPGSim.sandColors[Int.random(in: 0..<5)], width: 4)
+        let px: CGFloat = pan(p.x)
+        SoundEngine.shared.play(.grain, freq: 2400, gain: 0.4, pan: px, param: 0.5)
+        SoundEngine.shared.play(.whoosh, freq: 260, gain: 0.1, pan: px, param: 0.6)
+        SoundEngine.shared.play(.thump, freq: Music.freq(43), gain: 0.18, pan: px)
+        let m: Int = phraseMidi(base: 72)
+        SoundEngine.shared.playLater(0.06, .kalimba, freq: Music.freq(m), gain: 0.18, pan: px)
+        SoundEngine.shared.playLater(0.16, .sparkle, freq: Music.freq(m + 12), gain: 0.07, pan: -px)
+        Haptics.tap()
+    }
+
+    /// Finishes blowing a bubble and lets it float away.
+    private func releaseWand(id: Int) {
+        guard var f = fingers[id], f.wand else { return }
+        let r: CGFloat = f.blow
+        f.wand = false
+        f.blow = 0
+        f.blowStep = 0
+        fingers[id] = f
+        guard r > 16 * unit else { return }
+        var b = makeBubble(initial: false)
+        b.pos = f.pos
+        b.baseX = f.pos.x
+        b.r = r
+        b.appear = 1
+        b.speed = rnd(26, 46)
+        if bubbles.count >= 16 { bubbles.removeFirst() }
+        bubbles.append(b)
+        addRing(f.pos, maxR: r * 1.35, life: 0.6, color: Color.white.opacity(0.75), width: 2)
+        let px: CGFloat = pan(f.pos.x)
+        let small: CGFloat = clamp(1 - r / (100 * unit), 0, 1)
+        SoundEngine.shared.play(.plink, freq: midiFreq(small, base: 72, octaves: 1), gain: 0.2, pan: px)
+        SoundEngine.shared.play(.whoosh, freq: 700, gain: 0.05, pan: px, param: 0.4)
+        Haptics.tap()
+    }
+
+    private func stepWands(_ dt: CGFloat) {
+        let maxR: CGFloat = 92 * unit
+        for (k, f) in fingers where f.wand {
+            if t - f.born < 0.12 { continue }
+            var g = f
+            g.blow = min(maxR, g.blow + dt * 40 * unit * (1 + g.blow / maxR))
+            let stepSize: CGFloat = 12 * unit
+            let stepNow: Int = Int(g.blow / stepSize)
+            if stepNow > g.blowStep {
+                // The bubble sings its way up the scale as it grows.
+                g.blowStep = stepNow
+                let m: Int = Music.pentatonicStep(stepNow, base: 72)
+                SoundEngine.shared.play(.kalimba, freq: Music.freq(m), gain: 0.1, pan: pan(g.pos.x))
+                SoundEngine.shared.play(.shimmer, freq: Music.freq(m + 12), gain: 0.03, pan: -pan(g.pos.x))
+                feel("wand", gap: 0.1)
+            }
+            fingers[k] = g
+            if g.blow >= maxR { releaseWand(id: k) }
+        }
+    }
+
+    /// A tiny poke into the slime leaves a fresh air bubble and a bubbly blip.
+    private func slimePoke(at p: CGPoint) {
+        guard slimePts.count > 2 else { return }
+        var cx: CGFloat = 0
+        var cy: CGFloat = 0
+        for q in slimePts { cx += q.x; cy += q.y }
+        let cnt = CGFloat(slimePts.count)
+        let centroid = CGPoint(x: cx / cnt, y: cy / cnt)
+        var rel = p - centroid
+        let l: CGFloat = rel.length
+        let lim: CGFloat = slimeR * 0.7
+        if l > lim { rel = rel * (lim / l) }
+        slimeBubbles.append(SPGSlimeBubble(rel: rel, r: rnd(4, 10) * unit, phase: rnd(0, 6.28)))
+        if slimeBubbles.count > 18 { slimeBubbles.removeFirst(slimeBubbles.count - 18) }
+        let px: CGFloat = pan(p.x)
+        SoundEngine.shared.play(.plink, freq: Music.freq(phraseMidi(base: 67)), gain: 0.16, pan: px)
+        SoundEngine.shared.play(.fizz, freq: 900, gain: 0.05, pan: px, param: 0.3)
     }
 
     // MARK: Tool gesture alternatives
@@ -934,7 +1122,7 @@ fileprivate final class SPGSim {
         if len < 0.1 { return 0 }
         let dir = d * (1 / len)
         let perp = CGPoint(x: -dir.y, y: dir.x)
-        let R: CGFloat = 45
+        let R: CGFloat = 45 * unit
         let along: CGFloat = min(len, 40) * 6
         var touched = 0
         let len2: CGFloat = len * len
@@ -953,7 +1141,7 @@ fileprivate final class SPGSim {
                 let side: CGFloat = sideDot >= 0 ? 1 : -1
                 let sidePush: CGFloat = max(0, R * 0.75 - dist) * 0.35
                 g.pos = g.pos + perp * (side * sidePush)
-                let kick: CGPoint = dir * (along * fall) + perp * (side * 90 * fall)
+                let kick: CGPoint = dir * (along * fall) + perp * (side * 90 * unit * fall)
                 g.vel = g.vel + kick
                 grains[i] = g
                 touched += 1
@@ -989,6 +1177,28 @@ fileprivate final class SPGSim {
     private func stepSand(_ dt: CGFloat) {
         let w = size.width
         let h = size.height
+        // Holding a finger still gathers the sand into a little heap under it.
+        for (k, f) in fingers {
+            if t - f.born < 0.35 || f.vel.length > 80 { continue }
+            if f.pos.distance(to: f.origin) > 22 * unit { continue }
+            var held = f
+            held.scoop += dt
+            fingers[k] = held
+            let reach: CGFloat = 130 * unit
+            let core: CGFloat = 16 * unit
+            for i in grains.indices {
+                let off = f.pos - grains[i].pos
+                let d: CGFloat = off.length
+                if d < reach && d > core {
+                    let fall: CGFloat = 1 - d / reach
+                    grains[i].vel = grains[i].vel + off * (9 * fall / d)
+                }
+            }
+            if throttle.allow("sand.gather", gap: 0.22) {
+                SoundEngine.shared.play(.grain, freq: Float(rnd(1400, 2200)), gain: 0.1, pan: pan(f.pos.x), param: 0.25)
+                Haptics.tap()
+            }
+        }
         for i in grains.indices {
             var g = grains[i]
             g.pos = g.pos + g.vel * dt
@@ -1008,7 +1218,7 @@ fileprivate final class SPGSim {
         let w = size.width
         let h = size.height
         let fs: [SPGFinger] = Array(fingers.values)
-        let R: CGFloat = 150
+        let R: CGFloat = 150 * unit
         for i in drops.indices {
             var d = drops[i]
             if motion > 0 {
@@ -1038,6 +1248,30 @@ fileprivate final class SPGSim {
             if d.pos.y < -20 { d.pos.y += h + 40 }
             if d.pos.y > h + 20 { d.pos.y -= h + 40 }
             drops[i] = d
+        }
+        stepRisers(dt)
+    }
+
+    private func stepRisers(_ dt: CGFloat) {
+        if risers.isEmpty { return }
+        for i in risers.indices {
+            var b = risers[i]
+            b.age += dt
+            b.vel.y += b.gravity * dt
+            b.vel.x = b.vel.x * 0.96 + sin(t * 3 + b.size * 7) * 4
+            b.pos = b.pos + b.vel * dt
+            risers[i] = b
+        }
+        risers.removeAll { $0.age >= $0.life || $0.pos.y < -20 }
+    }
+
+    private func spawnRisers(at p: CGPoint, count: Int) {
+        let n: Int = motion > 0 ? count : max(1, count / 3)
+        for _ in 0..<n {
+            if risers.count >= 70 { return }
+            let v = CGPoint(x: rnd(-30, 30), y: rnd(-90, -40))
+            risers.append(SPGSpark(pos: p + CGPoint(x: rnd(-14, 14) * unit, y: rnd(-8, 8) * unit), vel: v, age: 0,
+                                   life: rnd(1.2, 2.4), size: rnd(2, 6.5) * unit, color: Color.white, gravity: -70))
         }
     }
 
@@ -1071,10 +1305,13 @@ fileprivate final class SPGSim {
                 SoundEngine.shared.play(.plink, freq: midiFreq(rnd(0, 1), base: 60, octaves: 1), gain: 0.1, pan: pan(p.x))
             }
         } else {
-            spawnBurst(at: p, colors: [Color(hex: 0xE6FF9A), Color(hex: 0x7CF5C8), Color.white], count: 8,
-                       speed: 140, gravity: 0, size: 4)
+            let c1 = Color.hue(slimeHue + 0.06, s: 0.45, b: 1)
+            let c2 = Color.hue(slimeHue - 0.1, s: 0.6, b: 1)
+            spawnBurst(at: p, colors: [c1, c2, Color.white], count: 8,
+                       speed: 140 * unit, gravity: 0, size: 4 * unit)
             SoundEngine.shared.play(.squish, freq: midiFreq(rnd(0.3, 0.8), base: 55), gain: 0.45, pan: pan(p.x), param: 0.35)
             SoundEngine.shared.play(.drop, freq: midiFreq(rnd(0, 0.5), base: 48, octaves: 1), gain: 0.14, pan: pan(p.x))
+            Haptics.tap()
         }
     }
 
@@ -1091,6 +1328,9 @@ fileprivate final class SPGSim {
     private func stepSlime(_ dt: CGFloat) {
         let n = slimePts.count
         if n < 3 { return }
+        // The slime's colour drifts very slowly around the rainbow.
+        slimeHue += Double(0.004 * dt * motion)
+        if slimeHue > 10 { slimeHue -= 10 }
         let breathe: CGFloat = 1 + 0.018 * sin(t * 1.3) * motion
         var pin = [CGFloat](repeating: 0, count: n)
         var target = [CGPoint](repeating: .zero, count: n)
@@ -1148,19 +1388,28 @@ fileprivate final class SPGSim {
     // MARK: Bubbles
 
     private func stepBubbles(_ dt: CGFloat) {
+        stepWands(dt)
+        var extra: Int = bubbles.count - 9
         for i in bubbles.indices {
             var b = bubbles[i]
             b.appear = min(1, b.appear + dt * 1.2)
             if motion > 0 {
                 b.pos.y -= b.speed * dt
-                let sway: CGFloat = sin(t * 0.6 + b.phase) * 16
+                let sway: CGFloat = sin(t * 0.6 + b.phase) * 16 * unit
                 b.pos.x = b.baseX + sway
             }
             bubbles[i] = b
             if b.pos.y < -b.r - 4 {
-                bubbles[i] = makeBubble(initial: false)
+                if extra > 0 {
+                    // Blown bubbles float away for good once there are more than usual.
+                    bubbles[i].appear = -1
+                    extra -= 1
+                } else {
+                    bubbles[i] = makeBubble(initial: false)
+                }
             }
         }
+        bubbles.removeAll { $0.appear < 0 }
     }
 
     @discardableResult
@@ -1191,7 +1440,7 @@ fileprivate final class SPGSim {
         }
         addRing(b.pos, maxR: b.r * 1.6, life: 0.6, color: Color.white.opacity(0.85), width: 3)
         capEffects()
-        let tt: CGFloat = 1 - (b.r - 34) / 40
+        let tt: CGFloat = clamp(1 - (b.r / max(unit, 0.1) - 34) / 50, 0, 1)
         SoundEngine.shared.play(.pop, freq: midiFreq(tt, base: 67), gain: 0.5, pan: pan(b.pos.x))
         SoundEngine.shared.play(.fizz, freq: midiFreq(tt, base: 84, octaves: 1), gain: 0.08, pan: pan(b.pos.x), param: 0.3)
         // Pops in quick succession climb the scale.
@@ -1231,8 +1480,9 @@ fileprivate final class SPGSim {
                 item.spin = 0
                 floaters.append(item)
                 let cols = SPGSim.floaterColors[item.colorIndex]
-                spawnBurst(at: p, colors: cols + [Color.white], count: 10, speed: 160, gravity: 0, size: 4)
-                let pickMidi: Int = Music.randomPentatonic(base: 79)
+                spawnBurst(at: p, colors: cols + [Color.white], count: 10, speed: 160 * unit, gravity: 0, size: 4 * unit)
+                Haptics.tap()
+                let pickMidi: Int = phraseMidi(base: 79)
                 SoundEngine.shared.play(.glass, freq: Music.freq(pickMidi), gain: 0.26, pan: pan(p.x))
                 SoundEngine.shared.play(.kalimba, freq: Music.freq(pickMidi - 12), gain: 0.16, pan: pan(p.x))
                 return
@@ -1262,6 +1512,14 @@ fileprivate final class SPGSim {
                 o.pos = o.pos + o.vel * dt
                 o.vel = o.vel * 0.988
                 o.rot += o.spin * dt
+                o.squash *= 0.84
+                // Fast shapes leave a short trail of sparkles.
+                let fly: CGFloat = o.vel.length
+                if fly > 650 && motion > 0 && sparks.count < 160 && Int.random(in: 0..<3) == 0 {
+                    let cols = SPGSim.floaterColors[clamp(o.colorIndex, 0, SPGSim.floaterColors.count - 1)]
+                    sparks.append(SPGSpark(pos: o.pos, vel: o.vel * -0.1, age: 0, life: 0.5,
+                                           size: rnd(2, 4) * unit, color: cols[Int.random(in: 0..<cols.count)], gravity: 0))
+                }
                 o.spin = o.spin * 0.985
                 var hit: CGFloat = 0
                 if o.pos.x < o.r {
@@ -1280,7 +1538,14 @@ fileprivate final class SPGSim {
                     o.pos.y = h - o.r
                     if o.vel.y > 0 { hit = max(hit, o.vel.y); o.vel.y = -o.vel.y * 0.72 }
                 }
+                if hit > 70 {
+                    // Squash flat against whichever wall it hit.
+                    let xHit: Bool = o.pos.x <= o.r + 0.5 || o.pos.x >= w - o.r - 0.5
+                    o.squash = max(o.squash, min(1, hit / 900))
+                    o.squashX = xHit
+                }
                 if hit > 70 && throttle.allow("floater.thump.\(o.id)", gap: 0.12) {
+                    if hit > 400 { feel("floater.bounce", gap: 0.08) }
                     let g: Float = Float(clamp(hit / 1200, 0.15, 0.6))
                     // Bigger shapes bounce lower; harder hits add a soft rubbery "tok".
                     let sizeT: CGFloat = clamp(1 - (o.r - 37) / 53, 0, 1)
@@ -1339,6 +1604,17 @@ fileprivate final class SPGSim {
 
     // MARK: - Drawing
 
+    private static func hash(_ i: Int, _ salt: Int) -> CGFloat {
+        let x: Double = sin(Double(i) * 12.9898 + Double(salt) * 78.233) * 43758.5453
+        return CGFloat(x - x.rounded(.down))
+    }
+
+    private static func wrap(_ v: CGFloat, _ m: CGFloat) -> CGFloat {
+        guard m > 0 else { return 0 }
+        let r = v.truncatingRemainder(dividingBy: m)
+        return r < 0 ? r + m : r
+    }
+
     func draw(_ gc: inout GraphicsContext, size: CGSize, now: TimeInterval) {
         let rect = CGRect(origin: .zero, size: size)
         if needsLayout || self.size.width < 4 {
@@ -1355,13 +1631,18 @@ fileprivate final class SPGSim {
         }
     }
 
-    private func drawRings(_ gc: inout GraphicsContext) {
+    private func drawRings(_ gc: inout GraphicsContext, echo: Bool = false) {
         for r in rings {
             let k: CGFloat = clamp(r.age / max(r.life, 0.01), 0, 1)
             let ease: CGFloat = 1 - (1 - k) * (1 - k)
             let rad: CGFloat = 6 + (r.maxR - 6) * ease
             let a: Double = Double(1 - k) * 0.8
             gc.stroke(Shapes.circle(r.pos, rad), with: .color(r.color.opacity(a)), lineWidth: r.width * (1 - k * 0.5))
+            if echo {
+                // A second, softer ring trails inside, like light bending through a ripple.
+                let inner: CGFloat = max(2, rad * 0.72)
+                gc.stroke(Shapes.circle(r.pos, inner), with: .color(Color.white.opacity(a * 0.35)), lineWidth: r.width * 0.6)
+            }
         }
     }
 
@@ -1384,69 +1665,114 @@ fileprivate final class SPGSim {
     }
 
     private func drawFingerHalos(_ gc: inout GraphicsContext, radius: CGFloat, color: Color) {
+        let rr: CGFloat = radius * unit
         for (_, f) in fingers {
-            gc.fill(Shapes.circle(f.pos, radius), with: .radialGradient(
-                Gradient(colors: [color.opacity(0.28), color.opacity(0)]),
-                center: f.pos, startRadius: 0, endRadius: radius))
+            gc.fill(Shapes.circle(f.pos, rr), with: .radialGradient(
+                Gradient(colors: [color.opacity(0.3), color.opacity(0)]),
+                center: f.pos, startRadius: 0, endRadius: rr))
         }
+    }
+
+    /// A slow diagonal band of light that glides across the scene when nobody is touching it.
+    private func drawSweep(_ gc: inout GraphicsContext, _ rect: CGRect, opacity: Double, speed: CGFloat) {
+        guard motion > 0 else { return }
+        let span: CGFloat = rect.width * 2.6
+        let sx: CGFloat = rect.minX - rect.width * 0.8 + SPGSim.wrap(t * rect.width * speed, span)
+        let stops: [Gradient.Stop] = [
+            Gradient.Stop(color: Color.white.opacity(0), location: 0),
+            Gradient.Stop(color: Color.white.opacity(opacity), location: 0.5),
+            Gradient.Stop(color: Color.white.opacity(0), location: 1),
+        ]
+        var lit = gc
+        lit.blendMode = .plusLighter
+        lit.fill(Path(rect), with: .linearGradient(Gradient(stops: stops),
+                                                   startPoint: CGPoint(x: sx, y: rect.minY),
+                                                   endPoint: CGPoint(x: sx + rect.width * 0.35, y: rect.maxY)))
     }
 
     // MARK: Sand drawing
 
     private func drawSand(_ gc: inout GraphicsContext, _ rect: CGRect) {
-        let bg = Gradient(colors: [Color(hex: 0xF9E8CC), Color(hex: 0xF2D4AA), Color(hex: 0xE7BF90)])
+        let bg = Gradient(colors: [Color(hex: 0xFFEAD6), Color(hex: 0xFFD6B8), Color(hex: 0xF7BC98)])
         gc.fill(Path(rect), with: .linearGradient(bg, startPoint: CGPoint(x: rect.midX, y: 0),
                                                    endPoint: CGPoint(x: rect.midX, y: rect.maxY)))
+        // Soft pastel tints pooled across the tray.
+        let big: CGFloat = max(rect.width, rect.height)
+        gc.fill(Path(rect), with: .radialGradient(
+            Gradient(colors: [Color(hex: 0xFF9EC8).opacity(0.28), Color(hex: 0xFF9EC8).opacity(0)]),
+            center: CGPoint(x: rect.width * 0.15, y: rect.height * 0.2), startRadius: 0, endRadius: big * 0.55))
+        gc.fill(Path(rect), with: .radialGradient(
+            Gradient(colors: [Color(hex: 0xB9A4FF).opacity(0.24), Color(hex: 0xB9A4FF).opacity(0)]),
+            center: CGPoint(x: rect.width * 0.85, y: rect.height * 0.85), startRadius: 0, endRadius: big * 0.55))
         gc.fill(Path(rect), with: .radialGradient(
             Gradient(colors: [Color.white.opacity(0.35), Color.white.opacity(0)]),
-            center: CGPoint(x: rect.width * 0.3, y: rect.height * 0.2), startRadius: 0,
-            endRadius: max(rect.width, rect.height) * 0.7))
+            center: CGPoint(x: rect.width * 0.35, y: rect.height * 0.25), startRadius: 0,
+            endRadius: big * 0.6))
 
+        // Fine grain texture in three tones.
         var dark = Path()
         var light = Path()
+        var tint = Path()
         for (i, s) in specks.enumerated() {
             let c = Shapes.circle(s.pos, s.r)
-            if i % 2 == 0 { dark.addPath(c) } else { light.addPath(c) }
+            switch i % 3 {
+            case 0: dark.addPath(c)
+            case 1: light.addPath(c)
+            default: tint.addPath(c)
+            }
         }
-        gc.fill(dark, with: .color(Color(hex: 0xB98A5A).opacity(0.25)))
-        gc.fill(light, with: .color(Color.white.opacity(0.4)))
+        gc.fill(dark, with: .color(Color(hex: 0xB07A50).opacity(0.25)))
+        gc.fill(light, with: .color(Color.white.opacity(0.45)))
+        gc.fill(tint, with: .color(Color(hex: 0xFF7FA8).opacity(0.22)))
 
         drawGrooves(&gc)
-        drawFingerHalos(&gc, radius: 50, color: Color.white)
+        drawFingerHalos(&gc, radius: 56, color: Color.white)
 
         var shadow = Path()
         var hl = Path()
         var body: [Path] = Array(repeating: Path(), count: 5)
         var under: [Path] = Array(repeating: Path(), count: 5)
+        let drop: CGFloat = 3 * unit
         for g in grains {
             let ci = clamp(g.color, 0, 4)
-            shadow.addPath(Shapes.circle(CGPoint(x: g.pos.x + 1.5, y: g.pos.y + 3), g.r))
+            shadow.addPath(Shapes.circle(CGPoint(x: g.pos.x + drop * 0.5, y: g.pos.y + drop), g.r))
             under[ci].addPath(Shapes.circle(g.pos, g.r))
             body[ci].addPath(Shapes.circle(CGPoint(x: g.pos.x - g.r * 0.08, y: g.pos.y - g.r * 0.1), g.r * 0.86))
             hl.addPath(Shapes.circle(CGPoint(x: g.pos.x - g.r * 0.34, y: g.pos.y - g.r * 0.36), g.r * 0.28))
         }
-        gc.fill(shadow, with: .color(Color(hex: 0xA8763F).opacity(0.28)))
+        gc.fill(shadow, with: .color(Color(hex: 0xA8663F).opacity(0.26)))
         for i in 0..<5 {
             gc.fill(under[i], with: .color(SPGSim.sandDeep[i]))
             gc.fill(body[i], with: .color(SPGSim.sandColors[i]))
         }
-        gc.fill(hl, with: .color(Color.white.opacity(0.55)))
+        gc.fill(hl, with: .color(Color.white.opacity(0.6)))
 
-        // Gentle shimmer on a few grains.
+        // Gentle glints that wander from grain to grain.
         if motion > 0 && !grains.isEmpty {
             var tw = gc
             tw.blendMode = .plusLighter
             let n = grains.count
-            for k in 0..<6 {
+            for k in 0..<8 {
                 let base: Int = Int(t * 0.4) * 7 + k * 37
                 let gi = base % n
                 let g = grains[gi]
                 let ph: CGFloat = sin(t * 2.2 + CGFloat(k))
-                let a: Double = Double(max(0, ph)) * 0.8
-                let sp = Shapes.sparkle(center: CGPoint(x: g.pos.x - g.r * 0.3, y: g.pos.y - g.r * 0.4), size: 6, rotation: t * 0.3)
+                let a: Double = Double(max(0, ph)) * 0.85
+                let c = CGPoint(x: g.pos.x - g.r * 0.3, y: g.pos.y - g.r * 0.4)
+                let sp = Shapes.sparkle(center: c, size: 7 * unit, rotation: t * 0.3)
                 tw.fill(sp, with: .color(Color.white.opacity(a)))
             }
         }
+        // Heaps being gathered get a warm glow underneath the finger.
+        for (_, f) in fingers where f.scoop > 0.05 {
+            let k: CGFloat = min(f.scoop / 1.2, 1)
+            let rr: CGFloat = 90 * unit
+            var lit = gc
+            lit.blendMode = .plusLighter
+            let grad = Gradient(colors: [Color(hex: 0xFFD6A0).opacity(0.35 * Double(k)), Color(hex: 0xFFD6A0).opacity(0)])
+            lit.fill(Shapes.circle(f.pos, rr), with: .radialGradient(grad, center: f.pos, startRadius: 0, endRadius: rr))
+        }
+        drawSweep(&gc, rect, opacity: 0.1, speed: 0.05)
 
         drawRings(&gc)
         drawSparks(&gc)
@@ -1458,7 +1784,8 @@ fileprivate final class SPGSim {
         var wide = [Path](repeating: Path(), count: buckets)
         var tines = [Path](repeating: Path(), count: buckets)
         var lights = [Path](repeating: Path(), count: buckets)
-        let offsets: [CGFloat] = [-18, -6, 6, 18]
+        let offsets: [CGFloat] = [-18 * unit, -6 * unit, 6 * unit, 18 * unit]
+        let lightOff: CGFloat = 2.5 * unit
         for g in grooves {
             let raw: Int = Int(g.age / SPGSim.grooveLife * CGFloat(buckets))
             let k = clamp(raw, 0, buckets - 1)
@@ -1472,36 +1799,62 @@ fileprivate final class SPGSim {
                 let off = perp * o
                 tines[k].move(to: g.a + off)
                 tines[k].addLine(to: g.b + off)
-                let offL = perp * (o + 2.5)
+                let offL = perp * (o + lightOff)
                 lights[k].move(to: g.a + offL)
                 lights[k].addLine(to: g.b + offL)
             }
         }
+        let wideW: CGFloat = 56 * unit
+        let tineW: CGFloat = max(2, 4 * unit)
+        let lightW: CGFloat = max(1, 2 * unit)
         for k in 0..<buckets {
             let a: Double = 1.0 - Double(k) / Double(buckets)
-            gc.stroke(wide[k], with: .color(Color(hex: 0xDDA672).opacity(0.3 * a)),
-                      style: StrokeStyle(lineWidth: 56, lineCap: .round, lineJoin: .round))
-            gc.stroke(tines[k], with: .color(Color(hex: 0xB47E4A).opacity(0.5 * a)),
-                      style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
-            gc.stroke(lights[k], with: .color(Color.white.opacity(0.45 * a)),
-                      style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+            gc.stroke(wide[k], with: .color(Color(hex: 0xE59A76).opacity(0.3 * a)),
+                      style: StrokeStyle(lineWidth: wideW, lineCap: .round, lineJoin: .round))
+            gc.stroke(tines[k], with: .color(Color(hex: 0xB0684A).opacity(0.5 * a)),
+                      style: StrokeStyle(lineWidth: tineW, lineCap: .round, lineJoin: .round))
+            gc.stroke(lights[k], with: .color(Color.white.opacity(0.5 * a)),
+                      style: StrokeStyle(lineWidth: lightW, lineCap: .round, lineJoin: .round))
         }
     }
 
     // MARK: Water drawing
 
     private func drawWater(_ gc: inout GraphicsContext, _ rect: CGRect) {
-        let bg = Gradient(colors: [Color(hex: 0x0B4A9E), Color(hex: 0x0A2468), Color(hex: 0x170C4E)])
+        let bg = Gradient(colors: [Color(hex: 0x0A6FC8), Color(hex: 0x0A2F86), Color(hex: 0x1C0C5E)])
         gc.fill(Path(rect), with: .linearGradient(bg, startPoint: CGPoint(x: rect.midX, y: 0),
                                                    endPoint: CGPoint(x: rect.midX, y: rect.maxY)))
         gc.fill(Path(rect), with: .radialGradient(
-            Gradient(colors: [Color(hex: 0x3AA8FF).opacity(0.35), Color(hex: 0x3AA8FF).opacity(0)]),
+            Gradient(colors: [Color(hex: 0x3AD8FF).opacity(0.38), Color(hex: 0x3AD8FF).opacity(0)]),
             center: CGPoint(x: rect.midX, y: -rect.height * 0.1), startRadius: 0, endRadius: rect.height * 0.95))
+        gc.fill(Path(rect), with: .radialGradient(
+            Gradient(colors: [Color(hex: 0xB07CFF).opacity(0.25), Color(hex: 0xB07CFF).opacity(0)]),
+            center: CGPoint(x: rect.width * 0.85, y: rect.height * 1.05), startRadius: 0, endRadius: rect.height * 0.7))
 
-        // Slow caustic light patches.
         let tt: CGFloat = t * motion
         let w = rect.width
         let h = rect.height
+
+        // Light shafts slanting down from the surface.
+        var shafts = gc
+        shafts.blendMode = .plusLighter
+        for i in 0..<4 {
+            let fi = CGFloat(i)
+            let x0: CGFloat = w * (0.12 + 0.24 * fi) + sin(tt * 0.12 + fi * 1.9) * w * 0.05
+            let topW: CGFloat = w * 0.05
+            let botW: CGFloat = w * 0.13
+            var q = Path()
+            q.move(to: CGPoint(x: x0 - topW, y: 0))
+            q.addLine(to: CGPoint(x: x0 + topW, y: 0))
+            q.addLine(to: CGPoint(x: x0 + botW + w * 0.12, y: h))
+            q.addLine(to: CGPoint(x: x0 - botW + w * 0.12, y: h))
+            q.closeSubpath()
+            let op: Double = 0.07 + 0.04 * Double(sin(tt * 0.3 + fi * 2))
+            let grad = Gradient(colors: [Color(hex: 0xBFF4FF).opacity(op), Color(hex: 0xBFF4FF).opacity(0)])
+            shafts.fill(q, with: .linearGradient(grad, startPoint: CGPoint(x: x0, y: 0), endPoint: CGPoint(x: x0, y: h * 0.85)))
+        }
+
+        // Slow caustic light patches.
         gc.drawLayer { l in
             l.addFilter(.blur(radius: 34))
             l.blendMode = .plusLighter
@@ -1510,27 +1863,59 @@ fileprivate final class SPGSim {
                 let cx: CGFloat = w * (0.12 + 0.16 * fi) + sin(tt * 0.13 + fi * 1.7) * 60
                 let cy: CGFloat = h * (0.25 + 0.1 * CGFloat(i % 3)) + cos(tt * 0.11 + fi) * 50
                 let er = CGRect(x: cx - 140, y: cy - 60, width: 280, height: 120)
-                l.fill(Path(ellipseIn: er), with: .color(Color(hex: 0x6FE3FF).opacity(0.07)))
+                l.fill(Path(ellipseIn: er), with: .color(Color(hex: 0x6FE3FF).opacity(0.08)))
             }
         }
-
-        drawMotes(&gc, color: Color(hex: 0xBFF4FF))
-        drawFingerHalos(&gc, radius: 90, color: Color(hex: 0x7FE8FF))
-
+        // A shimmering caustic net, like sunlight on the bottom of a pool.
+        var net = Path()
+        let lines = 7
+        let segs = 22
+        for j in 0..<lines {
+            let fj = CGFloat(j)
+            let baseY: CGFloat = h * (fj + 0.5) / CGFloat(lines)
+            for sIdx in 0...segs {
+                let u: CGFloat = CGFloat(sIdx) / CGFloat(segs)
+                let x: CGFloat = u * w
+                let wave1: CGFloat = sin(u * 9 + tt * 0.8 + fj * 1.3) * h * 0.025
+                let wave2: CGFloat = sin(u * 23 - tt * 1.1 + fj) * h * 0.008
+                let y: CGFloat = baseY + wave1 + wave2
+                if sIdx == 0 { net.move(to: CGPoint(x: x, y: y)) } else { net.addLine(to: CGPoint(x: x, y: y)) }
+            }
+            let baseX: CGFloat = w * (fj + 0.5) / CGFloat(lines)
+            for sIdx in 0...segs {
+                let u: CGFloat = CGFloat(sIdx) / CGFloat(segs)
+                let y: CGFloat = u * h
+                let wave1: CGFloat = sin(u * 8 - tt * 0.7 + fj * 1.7) * w * 0.025
+                let wave2: CGFloat = sin(u * 19 + tt * 0.9 + fj) * w * 0.008
+                let x: CGFloat = baseX + wave1 + wave2
+                if sIdx == 0 { net.move(to: CGPoint(x: x, y: y)) } else { net.addLine(to: CGPoint(x: x, y: y)) }
+            }
+        }
         var lit = gc
         lit.blendMode = .plusLighter
-        drawRings(&lit)
+        let netPulse: Double = 0.06 + 0.03 * Double(sin(tt * 0.9))
+        lit.stroke(net, with: .color(Color(hex: 0x9FF2FF).opacity(netPulse)), style: StrokeStyle(lineWidth: 2.5 * unit, lineJoin: .round))
+
+        drawMotes(&gc, color: Color(hex: 0xBFF4FF))
+        drawFingerHalos(&gc, radius: 100, color: Color(hex: 0x7FE8FF))
+        drawRings(&lit, echo: true)
 
         var glow = [Path](repeating: Path(), count: 6)
         var core = [Path](repeating: Path(), count: 6)
+        var streak = [Path](repeating: Path(), count: 6)
         var white = Path()
         for d in drops {
             let tw: CGFloat = 1 + 0.25 * sin(t * 1.6 + d.phase) * motion
-            let r: CGFloat = d.r * tw
+            let r: CGFloat = d.r * tw * unit
             let b = clamp(d.bucket, 0, 5)
             glow[b].addPath(Shapes.circle(d.pos, r * 2.6))
             core[b].addPath(Shapes.circle(d.pos, r))
-            white.addPath(Shapes.circle(d.pos, r * 0.42))
+            white.addPath(Shapes.circle(CGPoint(x: d.pos.x - r * 0.2, y: d.pos.y - r * 0.2), r * 0.42))
+            let sp: CGFloat = d.vel.length
+            if sp > 40 {
+                streak[b].move(to: d.pos)
+                streak[b].addLine(to: d.pos - d.vel * 0.06)
+            }
         }
         let glowCopy = glow
         gc.drawLayer { l in
@@ -1541,55 +1926,85 @@ fileprivate final class SPGSim {
             }
         }
         for k in 0..<6 {
+            lit.stroke(streak[k], with: .color(SPGSim.waterColors[k].opacity(0.45)),
+                       style: StrokeStyle(lineWidth: 3.5 * unit, lineCap: .round))
             lit.fill(core[k], with: .color(SPGSim.waterColors[k]))
         }
         lit.fill(white, with: .color(Color.white.opacity(0.75)))
+
+        // Little air bubbles rising to the surface.
+        if !risers.isEmpty {
+            var rims = Path()
+            var shines = Path()
+            for b in risers {
+                let k: CGFloat = clamp(b.age / max(b.life, 0.01), 0, 1)
+                if k > 0.98 { continue }
+                rims.addPath(Shapes.circle(b.pos, b.size))
+                shines.addPath(Shapes.circle(CGPoint(x: b.pos.x - b.size * 0.35, y: b.pos.y - b.size * 0.35), b.size * 0.3))
+            }
+            lit.stroke(rims, with: .color(Color.white.opacity(0.55)), lineWidth: 1.4)
+            lit.fill(shines, with: .color(Color.white.opacity(0.8)))
+        }
         drawSparks(&lit)
     }
 
     // MARK: Slime drawing
 
     private func drawSlime(_ gc: inout GraphicsContext, _ rect: CGRect) {
-        let bg = Gradient(colors: [Color(hex: 0x1B5C5C), Color(hex: 0x0E3040), Color(hex: 0x0A1A2E)])
+        let h0: Double = slimeHue
+        let bg = Gradient(colors: [Color.hue(h0 + 0.3, s: 0.62, b: 0.4), Color.hue(h0 + 0.38, s: 0.7, b: 0.22),
+                                   Color.hue(h0 + 0.45, s: 0.7, b: 0.12)])
         gc.fill(Path(rect), with: .radialGradient(bg, center: CGPoint(x: rect.midX, y: rect.midY * 0.9),
                                                    startRadius: 0, endRadius: max(rect.width, rect.height) * 0.75))
-        drawMotes(&gc, color: Color(hex: 0xC8FFB0))
+        drawMotes(&gc, color: Color.hue(h0 + 0.02, s: 0.35, b: 1))
 
         guard slimePts.count > 2 else { return }
         let path = Shapes.smoothClosed(slimePts)
         let box = path.boundingRect
 
         // Soft drop shadow
-        let shadowPath = path.offsetBy(dx: 0, dy: 26)
+        let shadowPath = path.offsetBy(dx: 0, dy: 26 * unit)
         gc.drawLayer { l in
             l.addFilter(.blur(radius: 22))
-            l.fill(shadowPath, with: .color(Color.black.opacity(0.4)))
+            l.fill(shadowPath, with: .color(Color.black.opacity(0.42)))
         }
         // Glow
+        let glowCol = Color.hue(h0 + 0.03, s: 0.7, b: 1, opacity: 0.38)
         gc.drawLayer { l in
-            l.addFilter(.blur(radius: 26))
+            l.addFilter(.blur(radius: 28))
             l.blendMode = .plusLighter
-            l.fill(path, with: .color(Color(hex: 0x9BEA4A).opacity(0.35)))
+            l.fill(path, with: .color(glowCol))
         }
         // Body
-        let bodyGrad = Gradient(colors: [Color(hex: 0xDDFF66), Color(hex: 0x98F04C), Color(hex: 0x2BD3A6), Color(hex: 0x129C9C)])
+        let bodyGrad = Gradient(colors: [Color.hue(h0 - 0.03, s: 0.6, b: 1), Color.hue(h0 + 0.03, s: 0.72, b: 0.96),
+                                         Color.hue(h0 + 0.2, s: 0.8, b: 0.84), Color.hue(h0 + 0.26, s: 0.88, b: 0.62)])
         gc.fill(path, with: .linearGradient(bodyGrad, startPoint: CGPoint(x: box.minX, y: box.minY),
                                              endPoint: CGPoint(x: box.maxX, y: box.maxY)))
 
-        // Inner rim shade
-        var inner = gc
-        inner.clip(to: path)
-        inner.drawLayer { l in
-            l.addFilter(.blur(radius: 10))
-            l.stroke(path, with: .color(Color(hex: 0x0B6E6E).opacity(0.55)), lineWidth: 26)
-        }
-
-        // Bubbles inside
         var cx: CGFloat = 0
         var cy: CGFloat = 0
         for p in slimePts { cx += p.x; cy += p.y }
         let cnt = CGFloat(slimePts.count)
         let centroid = CGPoint(x: cx / cnt, y: cy / cnt)
+
+        // Inner rim shade
+        var inner = gc
+        inner.clip(to: path)
+        let rimCol = Color.hue(h0 + 0.28, s: 0.9, b: 0.45, opacity: 0.55)
+        inner.drawLayer { l in
+            l.addFilter(.blur(radius: 10))
+            l.stroke(path, with: .color(rimCol), lineWidth: 26 * unit)
+        }
+        // A faint rainbow sheen that turns slowly, like light on glossy slime.
+        let iris = Gradient(colors: [Color(hex: 0xFF8AD8).opacity(0.5), Color(hex: 0xFFE38A).opacity(0.5),
+                                     Color(hex: 0x8CFFD8).opacity(0.5), Color(hex: 0x8CD8FF).opacity(0.5),
+                                     Color(hex: 0xC4A4FF).opacity(0.5), Color(hex: 0xFF8AD8).opacity(0.5)])
+        var sheen = inner
+        sheen.blendMode = .screen
+        sheen.opacity = 0.32
+        sheen.fill(path, with: .conicGradient(iris, center: centroid, angle: .radians(Double(t * 0.15))))
+
+        // Bubbles inside
         let sx: CGFloat = box.width / max(slimeR * 2, 1)
         let sy: CGFloat = box.height / max(slimeR * 2, 1)
         var bubbleFill = Path()
@@ -1606,23 +2021,40 @@ fileprivate final class SPGSim {
         }
         inner.fill(bubbleFill, with: .color(Color.white.opacity(0.14)))
         inner.stroke(bubbleRim, with: .color(Color.white.opacity(0.5)), lineWidth: 1.5)
-        inner.fill(bubbleShine, with: .color(Color.white.opacity(0.8)))
+        inner.fill(bubbleShine, with: .color(Color.white.opacity(0.85)))
 
         // Glossy highlights
         let hlRect = CGRect(x: box.minX + box.width * 0.18, y: box.minY + box.height * 0.09,
                             width: box.width * 0.34, height: box.height * 0.16)
         inner.fill(Path(ellipseIn: hlRect), with: .linearGradient(
-            Gradient(colors: [Color.white.opacity(0.75), Color.white.opacity(0)]),
+            Gradient(colors: [Color.white.opacity(0.8), Color.white.opacity(0)]),
             startPoint: CGPoint(x: hlRect.midX, y: hlRect.minY), endPoint: CGPoint(x: hlRect.midX, y: hlRect.maxY)))
         let dot = CGPoint(x: box.minX + box.width * 0.6, y: box.minY + box.height * 0.14)
-        inner.fill(Shapes.circle(dot, max(4, box.width * 0.025)), with: .color(Color.white.opacity(0.7)))
+        inner.fill(Shapes.circle(dot, max(4, box.width * 0.025)), with: .color(Color.white.opacity(0.75)))
         let lowRect = CGRect(x: box.minX + box.width * 0.55, y: box.minY + box.height * 0.74,
                              width: box.width * 0.25, height: box.height * 0.08)
-        inner.fill(Path(ellipseIn: lowRect), with: .color(Color.white.opacity(0.18)))
+        inner.fill(Path(ellipseIn: lowRect), with: .color(Color.white.opacity(0.2)))
+        // Top rim light.
+        let rimLight = Gradient(colors: [Color.white.opacity(0.6), Color.white.opacity(0)])
+        inner.stroke(path, with: .linearGradient(rimLight, startPoint: CGPoint(x: box.midX, y: box.minY),
+                                                 endPoint: CGPoint(x: box.midX, y: box.minY + box.height * 0.4)),
+                     lineWidth: 5 * unit)
 
-        gc.stroke(path, with: .color(Color.white.opacity(0.32)), lineWidth: 2)
+        gc.stroke(path, with: .color(Color.white.opacity(0.3)), lineWidth: 2)
 
-        drawFingerHalos(&gc, radius: 46, color: Color(hex: 0xE6FF9A))
+        // Wet, glossy fingertip contact where the slime is held.
+        var wet = gc
+        wet.blendMode = .plusLighter
+        for (_, f) in fingers where !f.grabs.isEmpty {
+            let rr: CGFloat = 34 * unit
+            let grad = Gradient(colors: [Color.white.opacity(0.32), Color.hue(h0, s: 0.5, b: 1, opacity: 0.12),
+                                         Color.hue(h0, s: 0.5, b: 1, opacity: 0)])
+            wet.fill(Shapes.circle(f.pos, rr), with: .radialGradient(grad, center: f.pos, startRadius: 0, endRadius: rr))
+            let glint = Shapes.circle(CGPoint(x: f.pos.x - rr * 0.3, y: f.pos.y - rr * 0.35), rr * 0.12)
+            wet.fill(glint, with: .color(Color.white.opacity(0.7)))
+        }
+
+        drawFingerHalos(&gc, radius: 46, color: Color.hue(h0, s: 0.4, b: 1))
         drawRings(&gc)
         var lit = gc
         lit.blendMode = .plusLighter
@@ -1631,38 +2063,65 @@ fileprivate final class SPGSim {
 
     // MARK: Bubbles drawing
 
+    private static let iris = Gradient(colors: [Color(hex: 0xFF8AD8), Color(hex: 0xFFE38A), Color(hex: 0x8CFFD8),
+                                                Color(hex: 0x8CD8FF), Color(hex: 0xC4A4FF), Color(hex: 0xFF8AD8)])
+
+    private func drawOneBubble(_ gc: inout GraphicsContext, c: CGPoint, r: CGFloat, tint: Color, phase: CGFloat, appear: CGFloat) {
+        let wob: CGFloat = 0.03 * sin(t * 2 + phase) * motion
+        let rx: CGFloat = r * (1 + wob)
+        let ry: CGFloat = r * (1 - wob)
+        let er = CGRect(x: c.x - rx, y: c.y - ry, width: rx * 2, height: ry * 2)
+        let shape = Path(ellipseIn: er)
+        var bc = gc
+        bc.opacity = Double(clamp(appear, 0, 1))
+        let fillGrad = Gradient(stops: [
+            Gradient.Stop(color: Color.white.opacity(0.03), location: 0),
+            Gradient.Stop(color: tint.opacity(0.08), location: 0.62),
+            Gradient.Stop(color: tint.opacity(0.42), location: 1),
+        ])
+        bc.fill(shape, with: .radialGradient(fillGrad, center: c, startRadius: 0, endRadius: r))
+        // Thin-film rainbow swirling just inside the edge.
+        let ang = Angle(radians: Double(t * 0.4 * motion + phase))
+        var film = bc
+        film.clip(to: shape)
+        film.blendMode = .screen
+        film.opacity = 0.45 * Double(clamp(appear, 0, 1))
+        film.stroke(shape, with: .conicGradient(SPGSim.iris, center: c, angle: ang), lineWidth: r * 0.45)
+        bc.stroke(shape, with: .conicGradient(SPGSim.iris, center: c, angle: ang), lineWidth: max(1.5, 2.5 * unit))
+        // Window reflection and a soft bounce light on the far side.
+        let hl = CGRect(x: c.x - r * 0.62, y: c.y - r * 0.68, width: r * 0.55, height: r * 0.32)
+        bc.fill(Path(ellipseIn: hl), with: .linearGradient(Gradient(colors: [Color.white.opacity(0.8), Color.white.opacity(0.1)]),
+                                                           startPoint: CGPoint(x: hl.midX, y: hl.minY),
+                                                           endPoint: CGPoint(x: hl.midX, y: hl.maxY)))
+        bc.fill(Shapes.circle(CGPoint(x: c.x - r * 0.18, y: c.y - r * 0.62), r * 0.06), with: .color(Color.white.opacity(0.85)))
+        var arc = Path()
+        let a0: CGFloat = 0.35
+        arc.move(to: CGPoint(x: c.x + cos(a0) * r * 0.82, y: c.y + sin(a0) * r * 0.82))
+        arc.addArc(center: c, radius: r * 0.82, startAngle: .radians(Double(a0)), endAngle: .radians(1.6), clockwise: false)
+        bc.stroke(arc, with: .color(Color.white.opacity(0.35)), style: StrokeStyle(lineWidth: max(1.5, r * 0.06), lineCap: .round))
+    }
+
     private func drawBubbles(_ gc: inout GraphicsContext, _ rect: CGRect) {
-        let bg = Gradient(colors: [Color(hex: 0x2B1E6E), Color(hex: 0x6A3BB8), Color(hex: 0xE88BC4)])
+        let bg = Gradient(colors: [Color(hex: 0x241A78), Color(hex: 0x7A3BD0), Color(hex: 0xFF8CC8)])
         gc.fill(Path(rect), with: .linearGradient(bg, startPoint: CGPoint(x: rect.midX, y: 0),
                                                    endPoint: CGPoint(x: rect.midX, y: rect.maxY)))
         gc.fill(Path(rect), with: .radialGradient(
-            Gradient(colors: [Color(hex: 0xFFC7F0).opacity(0.35), Color(hex: 0xFFC7F0).opacity(0)]),
+            Gradient(colors: [Color(hex: 0xFFC7F0).opacity(0.38), Color(hex: 0xFFC7F0).opacity(0)]),
             center: CGPoint(x: rect.width * 0.7, y: rect.height * 0.85), startRadius: 0, endRadius: rect.width * 0.6))
+        gc.fill(Path(rect), with: .radialGradient(
+            Gradient(colors: [Color(hex: 0x6FE3FF).opacity(0.22), Color(hex: 0x6FE3FF).opacity(0)]),
+            center: CGPoint(x: rect.width * 0.15, y: rect.height * 0.2), startRadius: 0, endRadius: rect.width * 0.55))
         drawMotes(&gc, color: Color.white)
+        drawSweep(&gc, rect, opacity: 0.06, speed: 0.04)
 
-        let iris = Gradient(colors: [Color(hex: 0xFF8AD8), Color(hex: 0xFFE38A), Color(hex: 0x8CFFD8),
-                                     Color(hex: 0x8CD8FF), Color(hex: 0xC4A4FF), Color(hex: 0xFF8AD8)])
         for b in bubbles {
-            let wob: CGFloat = 0.03 * sin(t * 2 + b.phase) * motion
-            let rx: CGFloat = b.r * (1 + wob)
-            let ry: CGFloat = b.r * (1 - wob)
-            let er = CGRect(x: b.pos.x - rx, y: b.pos.y - ry, width: rx * 2, height: ry * 2)
-            let shape = Path(ellipseIn: er)
             let tint = SPGSim.bubbleTints[clamp(b.tint, 0, SPGSim.bubbleTints.count - 1)]
-            var bc = gc
-            bc.opacity = Double(clamp(b.appear, 0, 1))
-            let fillGrad = Gradient(stops: [
-                Gradient.Stop(color: Color.white.opacity(0.03), location: 0),
-                Gradient.Stop(color: tint.opacity(0.08), location: 0.65),
-                Gradient.Stop(color: tint.opacity(0.4), location: 1),
-            ])
-            bc.fill(shape, with: .radialGradient(fillGrad, center: b.pos, startRadius: 0, endRadius: b.r))
-            let ang = Angle(radians: Double(t * 0.4 * motion + b.phase))
-            bc.stroke(shape, with: .conicGradient(iris, center: b.pos, angle: ang), lineWidth: 2.5)
-            let hl = CGRect(x: b.pos.x - b.r * 0.62, y: b.pos.y - b.r * 0.68, width: b.r * 0.55, height: b.r * 0.32)
-            bc.fill(Path(ellipseIn: hl), with: .color(Color.white.opacity(0.6)))
-            bc.fill(Shapes.circle(CGPoint(x: b.pos.x + b.r * 0.45, y: b.pos.y + b.r * 0.4), b.r * 0.07),
-                    with: .color(Color.white.opacity(0.55)))
+            drawOneBubble(&gc, c: b.pos, r: b.r, tint: tint, phase: b.phase, appear: b.appear)
+        }
+        // Bubbles being blown under a finger.
+        for (_, f) in fingers where f.wand && f.blow > 2 {
+            let tint = SPGSim.bubbleTints[Int(f.hue * 5) % SPGSim.bubbleTints.count]
+            drawOneBubble(&gc, c: f.pos, r: f.blow, tint: tint, phase: CGFloat(f.hue * 6), appear: 1)
         }
 
         var lit = gc
@@ -1674,24 +2133,35 @@ fileprivate final class SPGSim {
     // MARK: Paint drawing
 
     private func drawPaint(_ gc: inout GraphicsContext, _ rect: CGRect) {
-        gc.fill(Path(rect), with: .color(Palette.cream))
-        gc.fill(Path(rect), with: .radialGradient(
-            Gradient(colors: [Color(hex: 0xE9D9BF).opacity(0), Color(hex: 0xE9D9BF).opacity(0.6)]),
-            center: CGPoint(x: rect.midX, y: rect.midY),
-            startRadius: min(rect.width, rect.height) * 0.35, endRadius: max(rect.width, rect.height) * 0.75))
-        var fibers = Path()
-        for s in specks { fibers.addPath(Shapes.circle(s.pos, s.r)) }
-        gc.fill(fibers, with: .color(Color(hex: 0xBFA67E).opacity(0.18)))
+        if glow {
+            let bg = Gradient(colors: [Color(hex: 0x1A0E44), Color(hex: 0x0B0624)])
+            gc.fill(Path(rect), with: .radialGradient(bg, center: CGPoint(x: rect.midX, y: rect.midY),
+                                                       startRadius: 0, endRadius: max(rect.width, rect.height) * 0.75))
+            var stars = Path()
+            for s in specks { stars.addPath(Shapes.circle(s.pos, s.r * 0.8)) }
+            gc.fill(stars, with: .color(Color.white.opacity(0.22)))
+        } else {
+            gc.fill(Path(rect), with: .color(Palette.cream))
+            gc.fill(Path(rect), with: .radialGradient(
+                Gradient(colors: [Color(hex: 0xE9D9BF).opacity(0), Color(hex: 0xE9D9BF).opacity(0.6)]),
+                center: CGPoint(x: rect.midX, y: rect.midY),
+                startRadius: min(rect.width, rect.height) * 0.35, endRadius: max(rect.width, rect.height) * 0.75))
+            var fibers = Path()
+            for s in specks { fibers.addPath(Shapes.circle(s.pos, s.r)) }
+            gc.fill(fibers, with: .color(Color(hex: 0xBFA67E).opacity(0.18)))
+        }
 
         let all = dabs
         let count = all.count
         let cap = SPGSim.paintCap
+        let neon: Bool = glow
         gc.drawLayer { l in
-            l.addFilter(.blur(radius: 2.5))
+            l.addFilter(.blur(radius: neon ? 4 : 2.5))
+            if neon { l.blendMode = .plusLighter }
             for (i, d) in all.enumerated() {
                 let ageIndex: Int = i + cap - count
                 let fade: CGFloat = min(1, CGFloat(ageIndex) / 40)
-                let alpha: Double = Double(0.42 * fade)
+                let alpha: Double = Double((neon ? 0.32 : 0.5) * fade)
                 l.fill(Shapes.circle(d.pos, d.r), with: .color(d.color.opacity(alpha)))
             }
         }
@@ -1703,83 +2173,167 @@ fileprivate final class SPGSim {
                 let d = all[i]
                 sheen.addPath(Shapes.circle(CGPoint(x: d.pos.x - d.r * 0.25, y: d.pos.y - d.r * 0.3), d.r * 0.22))
             }
-            gc.fill(sheen, with: .color(Color.white.opacity(0.08)))
+            gc.fill(sheen, with: .color(Color.white.opacity(neon ? 0.12 : 0.1)))
+        }
+        // Glitter twinkles in the paint.
+        if motion > 0 && count > 0 {
+            var glitter = Path()
+            let gStart = max(0, count - 160)
+            var i = gStart
+            while i < count {
+                let d = all[i]
+                let tw: CGFloat = sin(t * 2.6 + CGFloat(i) * 1.37)
+                if tw > 0.7 {
+                    let gx: CGFloat = d.pos.x + (SPGSim.hash(i, 3) - 0.5) * d.r
+                    let gy: CGFloat = d.pos.y + (SPGSim.hash(i, 4) - 0.5) * d.r
+                    glitter.addPath(Shapes.sparkle(center: CGPoint(x: gx, y: gy), size: 5 * unit * (tw - 0.6) * 3, rotation: CGFloat(i)))
+                }
+                i += 3
+            }
+            var gl = gc
+            gl.blendMode = .plusLighter
+            gl.fill(glitter, with: .color(Color.white.opacity(neon ? 0.9 : 0.75)))
         }
 
         for (_, f) in fingers {
             let c = currentPaintColor(f.hue)
-            gc.stroke(Shapes.circle(f.pos, 34), with: .color(c.opacity(0.45)), lineWidth: 3)
+            let rr: CGFloat = 34 * unit
+            var tip = gc
+            tip.blendMode = neon ? .plusLighter : .normal
+            tip.fill(Shapes.circle(f.pos, rr * 1.3), with: .radialGradient(Gradient(colors: [c.opacity(0.35), c.opacity(0)]),
+                                                                         center: f.pos, startRadius: 0, endRadius: rr * 1.3))
+            gc.stroke(Shapes.circle(f.pos, rr), with: .color(c.opacity(0.55)), lineWidth: 3)
         }
-        drawRings(&gc)
-        drawSparks(&gc)
+        if neon {
+            var lit = gc
+            lit.blendMode = .plusLighter
+            drawRings(&lit)
+            drawSparks(&lit)
+        } else {
+            drawRings(&gc)
+            drawSparks(&gc)
+        }
     }
 
     // MARK: Floaters drawing
 
     private func drawFloaters(_ gc: inout GraphicsContext, _ rect: CGRect) {
-        let bg = Gradient(colors: [Color(hex: 0xB9E2FF), Color(hex: 0xE2DAFF), Color(hex: 0xFFE2EF)])
-        gc.fill(Path(rect), with: .linearGradient(bg, startPoint: CGPoint(x: rect.midX, y: 0),
-                                                   endPoint: CGPoint(x: rect.midX, y: rect.maxY)))
-        gc.fill(Path(rect), with: .radialGradient(
-            Gradient(colors: [Color(hex: 0xFFF6C8).opacity(0.9), Color(hex: 0xFFF6C8).opacity(0)]),
-            center: CGPoint(x: rect.width * 0.85, y: rect.height * 0.08), startRadius: 0, endRadius: rect.width * 0.45))
-
-        // Clouds
-        var clouds = Path()
-        for m in motes {
-            let r = m.r
-            clouds.addPath(Path(ellipseIn: CGRect(x: m.pos.x - r * 1.6, y: m.pos.y - r * 0.45, width: r * 3.2, height: r * 0.9)))
-            clouds.addPath(Shapes.circle(CGPoint(x: m.pos.x - r * 0.5, y: m.pos.y - r * 0.3), r * 0.6))
-            clouds.addPath(Shapes.circle(CGPoint(x: m.pos.x + r * 0.35, y: m.pos.y - r * 0.4), r * 0.75))
-        }
-        let cloudsCopy = clouds
-        gc.drawLayer { l in
-            l.addFilter(.blur(radius: 6))
-            l.fill(cloudsCopy, with: .color(Color.white.opacity(0.6)))
+        if glow {
+            let bg = Gradient(colors: [Color(hex: 0x0B0A2E), Color(hex: 0x1A0F4A), Color(hex: 0x2A1458)])
+            gc.fill(Path(rect), with: .linearGradient(bg, startPoint: CGPoint(x: rect.midX, y: 0),
+                                                       endPoint: CGPoint(x: rect.midX, y: rect.maxY)))
+            var stars = Path()
+            var bright = Path()
+            for i in 0..<60 {
+                let x: CGFloat = SPGSim.hash(i, 11) * rect.width
+                let y: CGFloat = SPGSim.hash(i, 12) * rect.height
+                let r: CGFloat = 0.8 + SPGSim.hash(i, 13) * 1.6
+                let tw: CGFloat = sin(t * 1.3 + CGFloat(i) * 2.1)
+                if tw > 0.5 {
+                    bright.addPath(Shapes.circle(CGPoint(x: x, y: y), r * 1.3))
+                } else {
+                    stars.addPath(Shapes.circle(CGPoint(x: x, y: y), r))
+                }
+            }
+            gc.fill(stars, with: .color(Color.white.opacity(0.4)))
+            gc.fill(bright, with: .color(Color.white.opacity(0.9)))
+        } else {
+            let bg = Gradient(colors: [Color(hex: 0xA8DCFF), Color(hex: 0xDCD2FF), Color(hex: 0xFFD8EA)])
+            gc.fill(Path(rect), with: .linearGradient(bg, startPoint: CGPoint(x: rect.midX, y: 0),
+                                                       endPoint: CGPoint(x: rect.midX, y: rect.maxY)))
+            gc.fill(Path(rect), with: .radialGradient(
+                Gradient(colors: [Color(hex: 0xFFF6C8).opacity(0.9), Color(hex: 0xFFF6C8).opacity(0)]),
+                center: CGPoint(x: rect.width * 0.85, y: rect.height * 0.08), startRadius: 0, endRadius: rect.width * 0.45))
+            // Clouds
+            var clouds = Path()
+            for m in motes {
+                let r = m.r
+                clouds.addPath(Path(ellipseIn: CGRect(x: m.pos.x - r * 1.6, y: m.pos.y - r * 0.45, width: r * 3.2, height: r * 0.9)))
+                clouds.addPath(Shapes.circle(CGPoint(x: m.pos.x - r * 0.5, y: m.pos.y - r * 0.3), r * 0.6))
+                clouds.addPath(Shapes.circle(CGPoint(x: m.pos.x + r * 0.35, y: m.pos.y - r * 0.4), r * 0.75))
+            }
+            let cloudsCopy = clouds
+            gc.drawLayer { l in
+                l.addFilter(.blur(radius: 6))
+                l.fill(cloudsCopy, with: .color(Color.white.opacity(0.65)))
+            }
         }
 
         // Precompute transformed paths
         var shapes: [Path] = []
         var lifts: [CGFloat] = []
+        shapes.reserveCapacity(floaters.count)
         for o in floaters {
             let held = o.heldBy != nil
             let speed = o.vel.length
             var bob: CGFloat = 0
-            if !held && speed < 20 { bob = sin(t * 1.1 + o.phase) * 5 * motion }
-            let s: CGFloat = held ? 1.08 : 1
-            let tr = CGAffineTransform(translationX: o.pos.x, y: o.pos.y + bob).rotated(by: o.rot).scaledBy(x: s, y: s)
+            if !held && speed < 20 { bob = sin(t * 1.1 + o.phase) * 5 * motion * unit }
+            let s: CGFloat = held ? 1.1 : 1
+            let sq: CGFloat = clamp(o.squash, 0, 1) * 0.24
+            let sx: CGFloat = o.squashX ? 1 - sq : 1 + sq
+            let sy: CGFloat = o.squashX ? 1 + sq : 1 - sq
+            let tr = CGAffineTransform(translationX: o.pos.x, y: o.pos.y + bob)
+                .scaledBy(x: sx, y: sy)
+                .rotated(by: o.rot)
+                .scaledBy(x: s, y: s)
             shapes.append(floaterPath(kind: o.kind, r: o.r).applying(tr))
-            lifts.append(held ? 28 : 12)
+            lifts.append(held ? 28 * unit : 12 * unit)
         }
 
         let shapesCopy = shapes
         let liftsCopy = lifts
-        gc.drawLayer { l in
-            l.addFilter(.blur(radius: 10))
-            for i in 0..<shapesCopy.count {
-                let sp = shapesCopy[i].offsetBy(dx: 0, dy: liftsCopy[i])
-                l.fill(sp, with: .color(Color(hex: 0x5B4A8A).opacity(0.22)))
+        let night: Bool = glow
+        if !night {
+            gc.drawLayer { l in
+                l.addFilter(.blur(radius: 10))
+                for i in 0..<shapesCopy.count {
+                    let sp = shapesCopy[i].offsetBy(dx: 0, dy: liftsCopy[i])
+                    l.fill(sp, with: .color(Color(hex: 0x5B4A8A).opacity(0.22)))
+                }
             }
         }
 
+        var lit = gc
+        lit.blendMode = .plusLighter
         for i in 0..<floaters.count {
             let o = floaters[i]
             let p = shapes[i]
             let cols = SPGSim.floaterColors[clamp(o.colorIndex, 0, SPGSim.floaterColors.count - 1)]
             let box = p.boundingRect
+            let held: Bool = o.heldBy != nil
+            // A coloured halo: always in the dark, and around a shape while it is held.
+            if night || held {
+                let hr: CGFloat = o.r * (night ? 2.0 : 1.6)
+                let hc = CGPoint(x: box.midX, y: box.midY)
+                let hOp: Double = night ? 0.5 : 0.35
+                let haloGrad = Gradient(colors: [cols[0].opacity(hOp), cols[1].opacity(hOp * 0.4), cols[1].opacity(0)])
+                lit.fill(Shapes.circle(hc, hr), with: .radialGradient(haloGrad, center: hc, startRadius: o.r * 0.4, endRadius: hr))
+            }
             gc.fill(p, with: .linearGradient(Gradient(colors: cols),
                                              startPoint: CGPoint(x: box.minX, y: box.minY),
                                              endPoint: CGPoint(x: box.maxX, y: box.maxY)))
             if o.kind == 4 {
                 gc.fill(Shapes.circle(CGPoint(x: box.midX, y: box.midY), o.r * 0.32), with: .color(Color(hex: 0xFFF3B0)))
             }
-            gc.stroke(p, with: .color(Color.white.opacity(0.55)), lineWidth: 3)
-            let shine = CGRect(x: box.minX + box.width * 0.22, y: box.minY + box.height * 0.18,
-                               width: box.width * 0.22, height: box.height * 0.12)
-            gc.fill(Path(ellipseIn: shine), with: .color(Color.white.opacity(0.55)))
+            if night {
+                lit.fill(p, with: .color(cols[0].opacity(0.25)))
+                lit.stroke(p, with: .color(Color.white.opacity(0.75)), lineWidth: 2.5)
+            } else {
+                gc.stroke(p, with: .color(Color.white.opacity(0.6)), lineWidth: 3)
+            }
+            let shine = CGRect(x: box.minX + box.width * 0.2, y: box.minY + box.height * 0.16,
+                               width: box.width * 0.26, height: box.height * 0.14)
+            gc.fill(Path(ellipseIn: shine), with: .linearGradient(Gradient(colors: [Color.white.opacity(0.75), Color.white.opacity(0.05)]),
+                                                                  startPoint: CGPoint(x: shine.midX, y: shine.minY),
+                                                                  endPoint: CGPoint(x: shine.midX, y: shine.maxY)))
         }
 
-        drawRings(&gc)
-        drawSparks(&gc)
+        if night {
+            drawRings(&lit)
+            drawSparks(&lit)
+        } else {
+            drawRings(&gc)
+            drawSparks(&gc)
+        }
     }
 }
