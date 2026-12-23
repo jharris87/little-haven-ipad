@@ -720,8 +720,9 @@ private final class GardenSim {
         for i in plants.indices {
             drawPlant(&gc, plants[i])
         }
+        let slot: CGFloat = plants.isEmpty ? 200 : size.width / CGFloat(plants.count)
         for i in plants.indices {
-            drawLabel(&gc, plants[i])
+            drawLabel(&gc, plants[i], slot: slot, index: i, canvasWidth: size.width)
         }
         drawAmbient(&gc)
         drawParticles(&gc)
@@ -921,11 +922,21 @@ private final class GardenSim {
         }
     }
 
-    private func drawLabel(_ gc: inout GraphicsContext, _ p: GardenPlant) {
+    private func drawLabel(_ gc: inout GraphicsContext, _ p: GardenPlant, slot: CGFloat, index: Int, canvasWidth: CGFloat) {
         let text = p.on ? "\u{266A} " + p.label : p.label
-        let width: CGFloat = CGFloat(text.count) * 10.5 + 30
-        let height: CGFloat = 34
-        let center = CGPoint(x: p.base.x, y: p.base.y + 34)
+        // Fit each pill inside its own slot so neighbours never overlap on narrow screens.
+        let room: CGFloat = max(44, slot - 6)
+        let natural: CGFloat = CGFloat(text.count) * 10.5 + 30
+        let scale: CGFloat = min(1, room / natural)
+        let fontSize: CGFloat = max(11, 18 * scale)
+        let width: CGFloat = min(natural * max(scale, 11.0 / 18.0), room)
+        let height: CGFloat = max(24, 34 * scale)
+        // Stagger alternate labels when the slots are tight.
+        let tight: Bool = scale < 0.8
+        let drop: CGFloat = tight && index % 2 == 1 ? height + 4 : 0
+        var cx: CGFloat = p.base.x
+        cx = min(max(cx, width / 2 + 4), canvasWidth - width / 2 - 4)
+        let center = CGPoint(x: cx, y: p.base.y + 30 + drop)
         let rect = CGRect(x: center.x - width / 2, y: center.y - height / 2, width: width, height: height)
         let pill = Path(roundedRect: rect, cornerRadius: height / 2)
         gc.fill(pill, with: .color(Color.black.opacity(0.22)))
@@ -933,7 +944,7 @@ private final class GardenSim {
             gc.fill(pill, with: .color(Color.hue(p.hue, s: 0.75, b: 0.9, opacity: 0.85 * Double(p.bloom))))
         }
         gc.stroke(pill, with: .color(Color.white.opacity(0.5)), lineWidth: 1.5)
-        gc.draw(Text(text).font(.rounded(18, .bold)).foregroundColor(.white), at: center, anchor: .center)
+        gc.draw(Text(text).font(.system(size: fontSize, weight: .bold, design: .rounded)).foregroundColor(.white), at: center, anchor: .center)
     }
 
     // MARK: Plants
